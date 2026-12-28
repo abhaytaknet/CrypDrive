@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Personal Cloud Drive</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_photos">Photos</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_transfers">Transfers</string>
+
+    <!-- Top bar & search -->
+    <string name="search_hint">Search in Drive</string>
+    <string name="my_drive">My Drive</string>
+    <string name="settings_title">Settings</string>
+
+    <!-- Lock & Auth -->
+    <string name="vault_locked_title">Vault Locked</string>
+    <string name="vault_locked_subtitle">Unlock with fingerprint or vault password to access your encrypted files.</string>
+    <string name="unlock_biometric">Unlock with Fingerprint</string>
+    <string name="unlock_password">Unlock with Password</string>
+    <string name="password_label">Vault Password</string>
+    <string name="biometric_prompt_title">Unlock Personal Cloud Drive</string>
+    <string name="biometric_prompt_subtitle">Confirm your fingerprint to decrypt the vault key</string>
+    <string name="biometric_prompt_negative">Use Password</string>
+    <string name="biometric_invalidated">Biometrics changed on this device. Please unlock with your vault password once to re-enable fingerprint unlock.</string>
+
+    <!-- Actions & Sheets -->
+    <string name="action_new_folder">New folder</string>
+    <string name="action_upload_files">Upload files</string>
+    <string name="action_open">Open</string>
+    <string name="action_download">Download</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_move">Move</string>
+    <string name="action_star">Add to Starred</string>
+    <string name="action_unstar">Remove from Starred</string>
+    <string name="action_info">File info</string>
+    <string name="action_trash">Move to Trash</string>
+    <string name="action_restore">Restore</string>
+    <string name="action_delete_forever">Delete permanently</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+
+    <!-- Sort & View -->
+    <string name="sort_name">Name (A-Z)</string>
+    <string name="sort_modified">Last modified</string>
+    <string name="sort_size">Size</string>
+    <string name="section_recent">Recent</string>
+    <string name="section_starred">Starred</string>
+    <string name="section_trash">Trash</string>
+
+    <!-- Settings -->
+    <string name="setting_dark_theme">Dark theme</string>
+    <string name="setting_rebuild_index">Rebuild index from Telegram</string>
+    <string name="setting_lock_now">Lock vault now</string>
+    <string name="setting_battery_opt">Background transfer battery settings</string>
+    <string name="setting_battery_opt_desc">Keep large uploads running smoothly on Samsung and other Android devices</string>
+
+    <!-- Empty & Transfer states -->
+    <string name="empty_folder">This folder is empty</string>
+    <string name="empty_transfers">No active or queued transfers</string>
+    <string name="transfer_notification_channel">Background Transfers</string>
+    <string name="transfer_notification_title">Personal Cloud Drive</string>
+    <string name="transfer_notification_body">Encrypting and syncing queued files…</string>
+    <string name="share_queued_message">Queued %1$d file(s) for encrypted upload</string>
+</resources>

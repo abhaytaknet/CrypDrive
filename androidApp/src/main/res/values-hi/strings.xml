@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Personal Cloud Drive</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">होम</string>
+    <string name="nav_photos">फ़ोटो</string>
+    <string name="nav_files">फ़ाइलें</string>
+    <string name="nav_transfers">ट्रांसफ़र</string>
+
+    <!-- Top bar & search -->
+    <string name="search_hint">ड्राइव में खोजें</string>
+    <string name="my_drive">मेरी ड्राइव</string>
+    <string name="settings_title">सेटिंग्स</string>
+
+    <!-- Lock & Auth -->
+    <string name="vault_locked_title">वॉल्ट लॉक है</string>
+    <string name="vault_locked_subtitle">अपनी एन्क्रिप्टेड फ़ाइलें खोलने के लिए फ़िंगरप्रिंट या वॉल्ट पासवर्ड का उपयोग करें।</string>
+    <string name="unlock_biometric">फ़िंगरप्रिंट से अनलॉक करें</string>
+    <string name="unlock_password">पासवर्ड से अनलॉक करें</string>
+    <string name="password_label">वॉल्ट पासवर्ड</string>
+    <string name="biometric_prompt_title">Personal Cloud Drive अनलॉक करें</string>
+    <string name="biometric_prompt_subtitle">वॉल्ट कुंजी डिक्रिप्ट करने के लिए फ़िंगरप्रिंट सत्यापित करें</string>
+    <string name="biometric_prompt_negative">पासवर्ड उपयोग करें</string>
+    <string name="biometric_invalidated">इस डिवाइस पर बायोमेट्रिक बदल गया है। कृपया एक बार वॉल्ट पासवर्ड से अनलॉक करें।</string>
+
+    <!-- Actions & Sheets -->
+    <string name="action_new_folder">नया फ़ोल्डर</string>
+    <string name="action_upload_files">फ़ाइलें अपलोड करें</string>
+    <string name="action_open">खोलें</string>
+    <string name="action_download">डाउनलोड करें</string>
+    <string name="action_rename">नाम बदलें</string>
+    <string name="action_move">स्थानांतरित करें</string>
+    <string name="action_star">स्टार में जोड़ें</string>
+    <string name="action_unstar">स्टार से हटाएं</string>
+    <string name="action_info">फ़ाइल जानकारी</string>
+    <string name="action_trash">ट्रैश में भेजें</string>
+    <string name="action_restore">पुनर्स्थापित करें</string>
+    <string name="action_delete_forever">स्थायी रूप से हटाएं</string>
+    <string name="action_cancel">रद्द करें</string>
+    <string name="action_confirm">पुष्टि करें</string>
+
+    <!-- Sort & View -->
+    <string name="sort_name">नाम (A-Z)</string>
+    <string name="sort_modified">अंतिम बदलाव</string>
+    <string name="sort_size">आकार</string>
+    <string name="section_recent">हाल की फ़ाइलें</string>
+    <string name="section_starred">स्टार की गई</string>
+    <string name="section_trash">ट्रैश</string>
+
+    <!-- Settings -->
+    <string name="setting_dark_theme">डार्क थीम</string>
+    <string name="setting_rebuild_index">Telegram से इंडेक्स फिर बनाएं</string>
+    <string name="setting_lock_now">वॉल्ट अभी लॉक करें</string>
+    <string name="setting_battery_opt">बैकग्राउंड ट्रांसफ़र बैटरी सेटिंग्स</string>
+    <string name="setting_battery_opt_desc">Samsung और अन्य Android डिवाइस पर बड़े अपलोड बिना रुके चलाने के लिए</string>
+
+    <!-- Empty & Transfer states -->
+    <string name="empty_folder">यह फ़ोल्डर खाली है</string>
+    <string name="empty_transfers">कोई सक्रिय या कतारबद्ध ट्रांसफ़र नहीं</string>
+    <string name="transfer_notification_channel">बैकग्राउंड ट्रांसफ़र</string>
+    <string name="transfer_notification_title">Personal Cloud Drive</string>
+    <string name="transfer_notification_body">कतारबद्ध फ़ाइलें एन्क्रिप्ट और सिंक हो रही हैं…</string>
+    <string name="share_queued_message">एन्क्रिप्टेड अपलोड के लिए %1$d फ़ाइल(ें) कतार में जोड़ी गईं</string>
+</resources>

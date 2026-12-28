@@ -1,0 +1,256 @@
+-- Core local index schema (encrypted with SQLCipher on Android & Windows)
+
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT NOT NULL PRIMARY KEY,
+    parent_id TEXT,
+    type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    mime TEXT,
+    created INTEGER NOT NULL,
+    modified INTEGER NOT NULL,
+    starred INTEGER NOT NULL DEFAULT 0,
+    trashed_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
+CREATE INDEX IF NOT EXISTS idx_nodes_trashed ON nodes(trashed_at);
+CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
+
+CREATE TABLE IF NOT EXISTS versions (
+    id TEXT NOT NULL PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    file_id BLOB NOT NULL,
+    wrapped_file_key BLOB NOT NULL,
+    content_hmac BLOB NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL,
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_versions_node ON versions(node_id);
+CREATE INDEX IF NOT EXISTS idx_versions_hmac ON versions(content_hmac);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    version_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    cipher_size INTEGER NOT NULL,
+    cipher_hash BLOB NOT NULL,
+    PRIMARY KEY (version_id, chunk_index),
+    FOREIGN KEY (version_id) REFERENCES versions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS journal (
+    op_id TEXT NOT NULL PRIMARY KEY,
+    message_id INTEGER NOT NULL UNIQUE,
+    operation BLOB NOT NULL,
+    applied INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS transfers (
+    id TEXT NOT NULL PRIMARY KEY,
+    direction TEXT NOT NULL,
+    source TEXT NOT NULL,
+    target_parent_id TEXT,
+    target_name TEXT,
+    mime TEXT,
+    file_id BLOB,
+    version_id TEXT,
+    wrapped_file_key BLOB,
+    content_hmac BLOB,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    chunk_size INTEGER NOT NULL DEFAULT 67108864,
+    chunk_count INTEGER NOT NULL DEFAULT 1,
+    next_chunk_index INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    done_bytes INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER,
+    error TEXT,
+    created INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transfers_state ON transfers(state);
+
+CREATE TABLE IF NOT EXISTS backup_items (
+    media_uri TEXT NOT NULL PRIMARY KEY,
+    modified INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    content_hmac BLOB NOT NULL,
+    node_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vault_meta (
+    key TEXT NOT NULL PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Nodes queries
+insertNode:
+INSERT OR REPLACE INTO nodes(id, parent_id, type, name, size, mime, created, modified, starred, trashed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+selectNodeById:
+SELECT * FROM nodes WHERE id = ?;
+
+selectAllNodes:
+SELECT * FROM nodes ORDER BY type ASC, name COLLATE NOCASE ASC;
+
+selectChildren:
+SELECT * FROM nodes
+WHERE ((:parentId IS NULL AND parent_id IS NULL) OR parent_id = :parentId)
+  AND trashed_at IS NULL
+ORDER BY CASE WHEN type = 'folder' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC;
+
+selectSiblingByName:
+SELECT * FROM nodes
+WHERE ((:parentId IS NULL AND parent_id IS NULL) OR parent_id = :parentId)
+  AND name = :name
+  AND trashed_at IS NULL;
+
+searchNodesByName:
+SELECT * FROM nodes
+WHERE trashed_at IS NULL AND name LIKE '%' || :query || '%' ESCAPE '\'
+ORDER BY modified DESC;
+
+selectStarredNodes:
+SELECT * FROM nodes WHERE starred = 1 AND trashed_at IS NULL ORDER BY modified DESC;
+
+selectRecentNodes:
+SELECT * FROM nodes WHERE type = 'file' AND trashed_at IS NULL ORDER BY modified DESC LIMIT :limit;
+
+selectTrashedNodes:
+SELECT * FROM nodes WHERE trashed_at IS NOT NULL ORDER BY trashed_at DESC;
+
+selectExpiredTrashedNodes:
+SELECT * FROM nodes WHERE trashed_at IS NOT NULL AND trashed_at <= :cutoffMillis;
+
+updateNodeName:
+UPDATE nodes SET name = ?, modified = ? WHERE id = ?;
+
+updateNodeParent:
+UPDATE nodes SET parent_id = ?, modified = ? WHERE id = ?;
+
+updateNodeStarred:
+UPDATE nodes SET starred = ?, modified = ? WHERE id = ?;
+
+updateNodeTrashedAt:
+UPDATE nodes SET trashed_at = ?, modified = ? WHERE id = ?;
+
+deleteNodeById:
+DELETE FROM nodes WHERE id = ?;
+
+countNodes:
+SELECT COUNT(*) FROM nodes;
+
+totalStorageBytes:
+SELECT COALESCE(SUM(size), 0) FROM nodes WHERE type = 'file' AND trashed_at IS NULL;
+
+-- Versions queries
+insertVersion:
+INSERT OR REPLACE INTO versions(id, node_id, file_id, wrapped_file_key, content_hmac, chunk_count, created)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+selectLatestVersionForNode:
+SELECT * FROM versions WHERE node_id = ? ORDER BY created DESC LIMIT 1;
+
+selectAllVersions:
+SELECT * FROM versions ORDER BY created ASC;
+
+selectVersionByContentHmac:
+SELECT v.* FROM versions v
+INNER JOIN nodes n ON n.id = v.node_id
+WHERE v.content_hmac = ? AND n.trashed_at IS NULL
+LIMIT 1;
+
+-- Chunks queries
+insertChunk:
+INSERT OR REPLACE INTO chunks(version_id, chunk_index, message_id, cipher_size, cipher_hash)
+VALUES (?, ?, ?, ?, ?);
+
+selectChunksForVersion:
+SELECT * FROM chunks WHERE version_id = ? ORDER BY chunk_index ASC;
+
+selectAllChunks:
+SELECT * FROM chunks ORDER BY version_id ASC, chunk_index ASC;
+
+selectMessageIdsForNode:
+SELECT c.message_id FROM chunks c
+INNER JOIN versions v ON v.id = c.version_id
+WHERE v.node_id = ?;
+
+deleteChunksForVersion:
+DELETE FROM chunks WHERE version_id = ?;
+
+-- Journal queries
+insertJournalEntry:
+INSERT OR IGNORE INTO journal(op_id, message_id, operation, applied)
+VALUES (?, ?, ?, ?);
+
+selectJournalByOpId:
+SELECT * FROM journal WHERE op_id = ?;
+
+selectMaxJournalMessageId:
+SELECT COALESCE(MAX(message_id), 0) FROM journal;
+
+countAppliedJournalEntries:
+SELECT COUNT(*) FROM journal WHERE applied = 1;
+
+-- Transfers queries
+upsertTransfer:
+INSERT OR REPLACE INTO transfers(
+    id, direction, source, target_parent_id, target_name, mime,
+    file_id, version_id, wrapped_file_key, content_hmac,
+    total_bytes, chunk_size, chunk_count, next_chunk_index,
+    state, done_bytes, retry_at, error, created
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+selectTransferById:
+SELECT * FROM transfers WHERE id = ?;
+
+selectNextRunnableTransfer:
+SELECT * FROM transfers
+WHERE state IN ('queued', 'uploading', 'waiting')
+  AND (retry_at IS NULL OR retry_at <= :nowMillis)
+ORDER BY created ASC
+LIMIT 1;
+
+selectAllTransfers:
+SELECT * FROM transfers ORDER BY created DESC;
+
+updateTransferProgress:
+UPDATE transfers
+SET next_chunk_index = ?, done_bytes = ?, state = ?, retry_at = ?, error = ?
+WHERE id = ?;
+
+deleteTransferById:
+DELETE FROM transfers WHERE id = ?;
+
+-- Vault metadata queries
+putVaultMeta:
+INSERT OR REPLACE INTO vault_meta(key, value) VALUES (?, ?);
+
+getVaultMeta:
+SELECT value FROM vault_meta WHERE key = ?;
+
+-- Backup items queries (Camera Backup deduplication)
+upsertBackupItem:
+INSERT OR REPLACE INTO backup_items(media_uri, modified, size, content_hmac, node_id)
+VALUES (?, ?, ?, ?, ?);
+
+selectBackupItemByUri:
+SELECT * FROM backup_items WHERE media_uri = ?;
+
+selectBackupItemByHmac:
+SELECT * FROM backup_items WHERE content_hmac = ? LIMIT 1;
+
+selectAllBackupItems:
+SELECT * FROM backup_items ORDER BY modified DESC;
+
+-- Full reset (used when restoring from an encrypted snapshot)
+clearAllIndexTables {
+    DELETE FROM chunks;
+    DELETE FROM versions;
+    DELETE FROM nodes;
+    DELETE FROM journal;
+}
