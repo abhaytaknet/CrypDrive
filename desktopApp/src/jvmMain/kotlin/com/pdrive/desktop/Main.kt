@@ -635,7 +635,20 @@ private fun DesktopOnboardingScreen(
                             ) { Text(if (useRecoveryCode) "Restore Vault" else "Open / Create Encrypted Vault") }
                         }
 
-                        is AuthState.Error -> Text(state.message, color = MaterialTheme.colorScheme.error)
+                        is AuthState.Error -> {
+                            Text(state.message, color = MaterialTheme.colorScheme.error)
+                            Button(
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                onClick = {
+                                    busy = true
+                                    scope.launch(Dispatchers.IO) {
+                                        runCatching { gateway.close() }
+                                        busy = false
+                                    }
+                                }
+                            ) { Text("Try Again") }
+                        }
                         AuthState.WaitingTdlibParameters, AuthState.LoggingOut -> CircularProgressIndicator()
                     }
                 }

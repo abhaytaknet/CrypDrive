@@ -13,6 +13,7 @@ import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android TDLib implementation powered by prebuilt TDLib Android AAR (org.drinkless.tdlib.Client).
@@ -27,6 +28,7 @@ class AndroidTdlibGateway : TelegramGateway {
     private var activeCredentials: TelegramApiCredentials? = null
     private var activePaths: StoragePaths? = null
     private var activeDbKey: ByteArray? = null
+    private val tdlibParametersSubmitted = AtomicBoolean(false)
 
     private val pendingUploads = ConcurrentHashMap<Long, CompletableDeferred<ConfirmedUpload>>()
     private val pendingDownloads = ConcurrentHashMap<Int, Pair<CompletableDeferred<String>, (TransferProgress) -> Unit>>()
@@ -38,6 +40,8 @@ class AndroidTdlibGateway : TelegramGateway {
     ) = withContext(Dispatchers.IO) {
         require(credentials.isValid) { "Valid Telegram api_id and api_hash are required." }
         require(tdlibDbEncryptionKey.isNotEmpty()) { "TDLib database encryption key must not be empty." }
+
+        tdlibParametersSubmitted.set(false)
 
         File(paths.tdlibDatabaseDir).mkdirs()
         File(paths.tdlibFilesDir).mkdirs()
@@ -303,6 +307,8 @@ class AndroidTdlibGateway : TelegramGateway {
                 val creds = activeCredentials ?: return
                 val paths = activePaths ?: return
                 val key = activeDbKey ?: return
+                // Send SetTdlibParameters exactly once; a duplicate is rejected with "Unexpected setTdlibParameters".
+                if (!tdlibParametersSubmitted.compareAndSet(false, true)) return
 
                 client?.send(
                     TdApi.SetTdlibParameters(

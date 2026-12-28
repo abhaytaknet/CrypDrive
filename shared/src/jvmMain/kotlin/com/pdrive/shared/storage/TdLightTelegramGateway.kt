@@ -40,6 +40,7 @@ class TdLightTelegramGateway : TelegramGateway {
     private var activeCredentials: TelegramApiCredentials? = null
     private var activePaths: StoragePaths? = null
     private var activeDbKey: ByteArray? = null
+    private val tdlibParametersSubmitted = AtomicBoolean(false)
 
     private val pendingUploads = ConcurrentHashMap<Long, PendingUpload>()
     private val pendingDownloads = ConcurrentHashMap<Int, PendingDownload>()
@@ -75,6 +76,12 @@ class TdLightTelegramGateway : TelegramGateway {
         require(tdlibDbEncryptionKey.isNotEmpty()) { "TDLib database encryption key must not be empty." }
 
         ensureNativeInit()
+
+        // Cleanly close any previous TDLib client (e.g. after "Try Again") before opening the DB again
+        if (client != null || clientFactory != null) {
+            runCatching { close() }
+        }
+        tdlibParametersSubmitted.set(false)
 
         File(paths.tdlibDatabaseDir).mkdirs()
         File(paths.tdlibFilesDir).mkdirs()
@@ -384,6 +391,10 @@ class TdLightTelegramGateway : TelegramGateway {
                 val creds = activeCredentials ?: return
                 val paths = activePaths ?: return
                 val key = activeDbKey ?: return
+                // Both the initial GetAuthorizationState response and TdLib's auth update can report this state.
+                // SetTdlibParameters must be sent exactly once, otherwise TDLib rejects the duplicate with
+                // "Unexpected setTdlibParameters" and the whole login would fail.
+                if (!tdlibParametersSubmitted.compareAndSet(false, true)) return
 
                 val params = TdApi.SetTdlibParameters().apply {
                     useTestDc = false
