@@ -8,11 +8,17 @@
     <a href="https://github.com/abhaytaknet/CrypDrive/releases/latest">
       <img src="https://img.shields.io/github/v/release/abhaytaknet/CrypDrive?color=2563EB&label=Download%20Latest&style=for-the-badge" alt="Download Latest Release" />
     </a>
+    <a href="docs/CrypDrive_Research_Paper.pdf">
+      <img src="https://img.shields.io/badge/Research%20Paper-PDF-DC2626?style=for-the-badge" alt="Research Paper PDF" />
+    </a>
     <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-0F172A?style=for-the-badge" alt="Platforms" />
     <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-16A34A?style=for-the-badge" alt="AES-256-GCM" />
     <img src="https://img.shields.io/badge/Server-Zero%20Backend-2563EB?style=for-the-badge" alt="Zero Backend" />
   </p>
 </div>
+
+> **Research Paper Available:** Read the formal 6-page 1990s-style systems &amp; security paper detailing CrypDrive's architecture, `PDRV v1` format, event-sourced index, pairing protocol, defect analysis, and source-review limitations:
+> [**Read Full Research Paper (PDF)**](docs/CrypDrive_Research_Paper.pdf) | [**Direct PDF Download**](https://github.com/abhaytaknet/CrypDrive/raw/main/docs/CrypDrive_Research_Paper.pdf)
 
 > **Disclaimer:** CrypDrive is an **unofficial** client powered by the official Telegram API (`TDLib` / `TDLight`). It is **not affiliated with or endorsed by Telegram**. Every user connects with their own free Telegram API credentials (`api_id` &amp; `api_hash`) — no developer server or shared keys exist.
 
@@ -193,12 +199,24 @@ bash scripts/build_linux_deb.sh
 
 ---
 
+## Research Paper
+
+A formal 6-page systems &amp; security research paper describing CrypDrive (`v1.0.1`, commit `9c0e012`) is included in this repository:
+
+- **Title:** *CrypDrive: Zero-Server, Client-Side Authenticated Encrypted Cloud Storage over Untrusted Messaging Infrastructure*
+- **Author:** Abhay Taknet (`@abhaytaknet`, Independent Systems Research)
+- **Paper:** [**`docs/CrypDrive_Research_Paper.pdf`**](docs/CrypDrive_Research_Paper.pdf) | [**Direct PDF Download**](https://github.com/abhaytaknet/CrypDrive/raw/main/docs/CrypDrive_Research_Paper.pdf)
+- **Covers:** System &amp; key-hierarchy architecture, `PDRV v1` binary format &amp; equations, event-sourced index &amp; snapshot consistency, real development defects (`SQLITE_CONSTRAINT_FOREIGNKEY 787` &amp; aliased key zeroization), bidirectional `ECDH P-256` + SAS LAN pairing, lazy chunked streaming, mandatory GitHub release updater, test verification summary, and an honest source-review analysis of residual weaknesses.
+
+---
+
 ## Security &amp; Privacy Overview
 
 - **Encryption:** Argon2id (`64 MiB / 3 iter / p=4`), HKDF-SHA256 subkeys, AES-256-GCM authenticated 1 MiB segments (`PDRV v1`), Crockford Base32 256-bit Paper Recovery Code with checksum.
 - **Local Storage:** SQLCipher-encrypted metadata index (`index.db` / `pdrive_index.db`). Temporary encrypted chunks are cleaned up after upload; uploaded source files are never permanently duplicated.
 - **Android Hardening:** `FLAG_SECURE` prevents screenshots / recent-apps thumbnail leaks, `usesCleartextTraffic=false`, `AndroidKeystore` + `BiometricPrompt` (`AUTH_BIOMETRIC_STRONG`), 2-minute background auto-lock.
 - **Detailed Docs:**
+  - [`docs/CrypDrive_Research_Paper.pdf`](docs/CrypDrive_Research_Paper.pdf) — full 6-page technical research paper (PDF)
   - [`docs/FORMAT.md`](docs/FORMAT.md) — `PDRV v1` binary object &amp; vault header spec
   - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — threat model &amp; invariants
   - [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md) — security audit notes
