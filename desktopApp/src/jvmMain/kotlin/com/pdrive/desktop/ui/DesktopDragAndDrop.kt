@@ -31,9 +31,26 @@ object DesktopDragAndDrop {
         onDragHoverChange: (Boolean) -> Unit,
         onEntriesDropped: (List<File>) -> Unit
     ): () -> Unit {
+        val uriListFlavor = runCatching { DataFlavor("text/uri-list;class=java.lang.String") }.getOrNull()
+
+        fun extractDroppedFiles(transferable: java.awt.datatransfer.Transferable): List<File> {
+            if (transferable.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                @Suppress("UNCHECKED_CAST")
+                val rawList = transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
+                return rawList.orEmpty().filter { it.exists() && it.canRead() }
+            }
+            if (uriListFlavor != null && transferable.isDataFlavorSupported(uriListFlavor)) {
+                val rawText = runCatching { transferable.getTransferData(uriListFlavor) as? String }.getOrNull().orEmpty()
+                return parseUriListFiles(rawText)
+            }
+            return emptyList()
+        }
+
         val adapter = object : DropTargetAdapter() {
             private fun acceptIfSupported(dtde: DropTargetDragEvent): Boolean {
-                return if (dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                val supported = dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) ||
+                    (uriListFlavor != null && dtde.isDataFlavorSupported(uriListFlavor))
+                return if (supported) {
                     dtde.acceptDrag(DnDConstants.ACTION_COPY)
                     onDragHoverChange(true)
                     true
@@ -57,16 +74,14 @@ object DesktopDragAndDrop {
 
             override fun drop(dtde: DropTargetDropEvent) {
                 onDragHoverChange(false)
-                if (!dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                val supported = dtde.isDataFlavorSupported(DataFlavor.javaFileListFlavor) ||
+                    (uriListFlavor != null && dtde.isDataFlavorSupported(uriListFlavor))
+                if (!supported) {
                     dtde.rejectDrop()
                     return
                 }
                 dtde.acceptDrop(DnDConstants.ACTION_COPY)
-                val dropped = runCatching {
-                    @Suppress("UNCHECKED_CAST")
-                    val rawList = dtde.transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
-                    rawList.orEmpty().filter { it.exists() && it.canRead() }
-                }.getOrDefault(emptyList())
+                val dropped = runCatching { extractDroppedFiles(dtde.transferable) }.getOrDefault(emptyList())
                 dtde.dropComplete(dropped.isNotEmpty())
                 if (dropped.isNotEmpty()) {
                     onEntriesDropped(dropped)
@@ -109,19 +124,36 @@ object DesktopDragAndDrop {
         }
     }
 
+    private fun parseUriListFiles(rawText: String): List<File> =
+        rawText.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .mapNotNull { line ->
+                runCatching {
+                    val uri = java.net.URI(line)
+                    if (uri.scheme.equals("file", ignoreCase = true)) File(uri) else null
+                }.getOrNull()
+            }
+            .filter { it.exists() && it.canRead() }
+            .toList()
+
     /**
-     * Reads files/folders copied to the Windows clipboard (e.g. Ctrl+C in File Explorer).
+     * Reads files/folders copied to the clipboard (Ctrl+C in Windows Explorer or Linux Thunar/Nautilus/Dolphin).
      */
     fun readClipboardFiles(): List<File> {
-        return runCatching {
+        return runCatching<List<File>> {
             val clipboard = Toolkit.getDefaultToolkit().systemClipboard
             if (clipboard.isDataFlavorAvailable(DataFlavor.javaFileListFlavor)) {
                 @Suppress("UNCHECKED_CAST")
                 val list = clipboard.getData(DataFlavor.javaFileListFlavor) as? List<File>
-                list.orEmpty().filter { it.exists() && it.canRead() }
-            } else {
-                emptyList()
+                return@runCatching list.orEmpty().filter { it.exists() && it.canRead() }
             }
+            val uriListFlavor = runCatching { DataFlavor("text/uri-list;class=java.lang.String") }.getOrNull()
+            if (uriListFlavor != null && clipboard.isDataFlavorAvailable(uriListFlavor)) {
+                val raw = clipboard.getData(uriListFlavor) as? String ?: return@runCatching emptyList()
+                return@runCatching parseUriListFiles(raw)
+            }
+            emptyList()
         }.getOrDefault(emptyList())
     }
 
@@ -209,6 +241,7 @@ object DesktopDragAndDrop {
      * CrypDrive logo in the title bar instead of a generic placeholder box icon.
      */
     private fun resolveDialogIconPath(): String? {
+        if (!isWindows()) return null
         return runCatching {
             val localAppData = System.getenv("LOCALAPPDATA") ?: System.getProperty("java.io.tmpdir")
             val dir = File(localAppData, "CrypDriveData").also { it.mkdirs() }

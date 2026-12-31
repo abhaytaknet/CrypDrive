@@ -106,20 +106,12 @@ fun DesktopRecoveryCodeScreen(
     onVerified: () -> Unit
 ) {
     val displayString = remember(recoveryCode) { recoveryCode.toDisplayString() }
-    val groups = remember(displayString) { displayString.split("-") }
-    val checkIndices = remember(groups) {
-        val pool = (1..groups.size).shuffled()
-        listOf(pool[0], pool[1]).sorted()
-    }
-    var firstInput by remember { mutableStateOf("") }
-    var secondInput by remember { mutableStateOf("") }
-    var acknowledged by remember { mutableStateOf(false) }
-    var verifyError by remember { mutableStateOf<String?>(null) }
+    var copied by remember { mutableStateOf(false) }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Card(
-                modifier = Modifier.widthIn(max = 600.dp).fillMaxWidth().padding(24.dp),
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 shape = RoundedCornerShape(16.dp)
@@ -128,49 +120,27 @@ fun DesktopRecoveryCodeScreen(
                     modifier = Modifier.padding(28.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text("Save Your Paper Recovery Code", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("Backup Recovery Code", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "This is shown ONCE. If you forget your vault password, this code is the ONLY way to recover your files. Write it down on paper and keep it offline.",
+                        text = "Save this code somewhere safe (only needed if you forget your password or lose all devices).",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
                     ) {
                         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(displayString, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { copyToClipboard(displayString) }) { Text("Copy once") }
-                                Text(
-                                    text = "11 groups (numbered 1 to ${groups.size})",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.align(Alignment.CenterVertically)
-                                )
+                            OutlinedButton(onClick = { copyToClipboard(displayString); copied = true }) {
+                                Text(if (copied) "Copied!" else "Copy Code")
                             }
                         }
                     }
-                    Text("To confirm you saved it, type group #${checkIndices[0]} and group #${checkIndices[1]}:", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedTextField(value = firstInput, onValueChange = { firstInput = it; verifyError = null }, label = { Text("Group #${checkIndices[0]}") }, singleLine = true, modifier = Modifier.weight(1f))
-                        OutlinedTextField(value = secondInput, onValueChange = { secondInput = it; verifyError = null }, label = { Text("Group #${checkIndices[1]}") }, singleLine = true, modifier = Modifier.weight(1f))
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = acknowledged, onCheckedChange = { acknowledged = it })
-                        Text("I have written down this recovery code safely.", style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (!verifyError.isNullOrBlank()) {
-                        Text(verifyError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                    }
                     Button(
-                        enabled = acknowledged && firstInput.isNotBlank() && secondInput.isNotBlank(),
                         modifier = Modifier.fillMaxWidth().height(46.dp),
-                        onClick = {
-                            val ok = recoveryCode.verifyGroups(mapOf(checkIndices[0] to firstInput.trim(), checkIndices[1] to secondInput.trim()))
-                            if (ok) onVerified() else verifyError = "Entered groups do not match. Check group #${checkIndices[0]} and #${checkIndices[1]} carefully."
-                        }
-                    ) { Text("Confirm & Open CrypDrive") }
+                        onClick = onVerified
+                    ) { Text("Continue to CrypDrive") }
                 }
             }
         }
@@ -1611,7 +1581,7 @@ fun DriveDesktopWorkspace(
                     Text("Security & Account", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     OutlinedButton(onClick = { showSettingsDialog = false; showChangePasswordDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("Change Vault Password") }
                     OutlinedButton(onClick = { showSettingsDialog = false; showShortcutsDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("Keyboard Shortcuts") }
-                    OutlinedButton(onClick = { showSettingsDialog = false; onCheckForUpdates() }, modifier = Modifier.fillMaxWidth()) { Text("Check for Updates (v1.0.0)") }
+                    OutlinedButton(onClick = { showSettingsDialog = false; onCheckForUpdates() }, modifier = Modifier.fillMaxWidth()) { Text("Check for Updates (v1.0.1)") }
                     OutlinedButton(onClick = { showSettingsDialog = false; showAboutDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("About & How to Use CrypDrive") }
                     Button(onClick = { showSettingsDialog = false; onLockNow() }, modifier = Modifier.fillMaxWidth()) { Text("Lock Vault Now") }
                     OutlinedButton(
@@ -1622,7 +1592,7 @@ fun DriveDesktopWorkspace(
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     Text(
-                        "CrypDrive v1.0.0 • Unofficial Telegram API client (not affiliated with Telegram). Playback engine: libVLC (LGPLv2.1+) & vlcj (GPLv3). Light mode.",
+                        "CrypDrive v1.0.1 • Unofficial Telegram API client (not affiliated with Telegram). Playback engine: libVLC (LGPLv2.1+) & vlcj (GPLv3). Light mode.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2292,7 +2262,7 @@ private fun DesktopAboutDialog(
                 }
                 Column {
                     Text("About CrypDrive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    Text("v1.0.0 • End-to-End Encrypted Personal Cloud Drive", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("v1.0.1 • End-to-End Encrypted Personal Cloud Drive", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         },
@@ -2351,7 +2321,7 @@ private fun DesktopAboutDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Text(
-                    "CrypDrive v1.0.0 is an unofficial client using the Telegram API (not affiliated with Telegram). Open-source components: libVLC (LGPLv2.1+), vlcj (GPLv3), TDLight Java, Bouncy Castle, ZXing, SQLDelight, SQLCipher, Compose Multiplatform.",
+                    "CrypDrive v1.0.1 is an unofficial client using the Telegram API (not affiliated with Telegram). Open-source components: libVLC (LGPLv2.1+), vlcj (GPLv3), TDLight Java, Bouncy Castle, ZXing, SQLDelight, SQLCipher, Compose Multiplatform.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

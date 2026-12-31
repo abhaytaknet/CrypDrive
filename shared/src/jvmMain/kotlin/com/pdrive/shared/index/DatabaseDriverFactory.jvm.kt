@@ -29,6 +29,22 @@ actual class EncryptedDatabaseDriverFactory {
 
         // Verify the database is readable with this key and create schema if new
         DriveDatabase.Schema.create(driver)
+        // Ensure existing databases receive the transfer_chunks staging table without data loss
+        driver.execute(
+            null,
+            """
+            CREATE TABLE IF NOT EXISTS transfer_chunks (
+                transfer_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                cipher_size INTEGER NOT NULL,
+                cipher_hash BLOB NOT NULL,
+                PRIMARY KEY (transfer_id, chunk_index),
+                FOREIGN KEY (transfer_id) REFERENCES transfers(id) ON DELETE CASCADE
+            );
+            """.trimIndent(),
+            0
+        )
         // SQLite disables foreign key enforcement by default per connection; enable so ON DELETE CASCADE works.
         driver.execute(null, "PRAGMA foreign_keys = ON;", 0)
         return driver

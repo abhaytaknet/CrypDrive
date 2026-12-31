@@ -19,8 +19,8 @@ import java.security.MessageDigest
  * to trigger mandatory updates across Windows, Linux, and Android automatically.
  */
 object GitHubUpdateConfig {
-    const val CURRENT_VERSION: String = "1.0.0"
-    const val CURRENT_VERSION_CODE: Int = 10000
+    const val CURRENT_VERSION: String = "1.0.1"
+    const val CURRENT_VERSION_CODE: Int = 10001
     const val GITHUB_OWNER: String = "abhaytaknet"
     const val GITHUB_REPO: String = "CrypDrive"
 

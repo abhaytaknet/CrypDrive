@@ -8,9 +8,16 @@ OUT_DIR="${CRYPDRIVE_OUT_DIR:-$SRC_DIR/dist}"
 echo "[CrypDrive] Syncing sources from $SRC_DIR -> $BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 rm -rf "$BUILD_DIR"/*
-cp -r "$SRC_DIR"/. "$BUILD_DIR"/
-rm -rf "$BUILD_DIR/.git" "$BUILD_DIR/local.properties" "$BUILD_DIR/build" "$BUILD_DIR/.gradle" \
-       "$BUILD_DIR/shared/build" "$BUILD_DIR/desktopApp/build" "$BUILD_DIR/androidApp/build"
+tar -C "$SRC_DIR" \
+  --exclude='.git' \
+  --exclude='.gradle' \
+  --exclude='.kotlin' \
+  --exclude='local.properties' \
+  --exclude='build' \
+  --exclude='shared/build' \
+  --exclude='desktopApp/build' \
+  --exclude='androidApp/build' \
+  -cf - . | tar -C "$BUILD_DIR" -xf -
 
 cd "$BUILD_DIR"
 sed -i 's/\r$//' gradlew gradle/wrapper/gradle-wrapper.properties

@@ -171,7 +171,7 @@ class TransferEngine(
         val currentHmac = computeContentHmac(sourceFile)
         val savedHmac = transfer.content_hmac
         if (savedHmac == null || !MessageDigest.isEqual(savedHmac, currentHmac) || sourceFile.length() != transfer.total_bytes) {
-            transfer.version_id?.let { index.clearChunksForVersion(it) }
+            index.clearTransferChunks(transfer.id)
             val newFileId = CryptoPrimitives.randomBytes(ObjectHeader.FILE_ID_BYTES)
             val newVersionId = UUID.randomUUID().toString()
             val newKey = VaultKeyManager.generateFileKey()
@@ -283,9 +283,10 @@ class TransferEngine(
                         }
                     }
 
-                    // Persist confirmed chunk immediately so crash/restart resumes from chunkIdx + 1
-                    index.saveConfirmedChunk(
-                        versionId = versionId,
+                    // Persist confirmed chunk immediately in transfer_chunks (FK references transfers.id, which
+                    // already exists!) so crash/restart resumes cleanly without violating versions.id FK.
+                    index.saveTransferChunk(
+                        transferId = transfer.id,
                         chunkIndex = chunkIdx,
                         messageId = confirmed.finalMessageId,
                         cipherSize = cipherSize,
@@ -337,7 +338,7 @@ class TransferEngine(
             }
 
             // ONLY after ALL chunks succeed: publish one encrypted AddFile journal entry
-            val confirmedChunks = index.getChunksForVersion(versionId).map {
+            val confirmedChunks = index.getTransferChunks(transfer.id).map {
                 ChunkRecord(
                     chunkIndex = it.chunk_index.toInt(),
                     messageId = it.message_id,
@@ -364,6 +365,7 @@ class TransferEngine(
                 createdMillis = nowProvider()
             )
             publishAndApplyJournal(op)
+            index.clearTransferChunks(transfer.id)
 
             index.updateTransferState(
                 id = transfer.id,
@@ -597,7 +599,7 @@ class TransferEngine(
     fun cancelTransfer(transferId: String) {
         val transfer = index.getTransfer(transferId) ?: return
         if (transfer.state == "done") return
-        transfer.version_id?.let { index.clearChunksForVersion(it) }
+        index.clearTransferChunks(transferId)
         index.deleteTransfer(transferId)
     }
 

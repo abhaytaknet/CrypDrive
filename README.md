@@ -74,16 +74,16 @@ flowchart TD
 Grab the latest installers from [**GitHub Releases**](https://github.com/abhaytaknet/CrypDrive/releases/latest):
 
 ### Windows (Windows 10 / 11, 64-bit)
-1. Download **`CrypDrive-1.0.0.msi`** from Releases.
+1. Download **`CrypDrive-1.0.1.msi`** from Releases.
 2. Double-click to install (per-user install — no administrator prompt required).
 3. Launch **CrypDrive** from the Start Menu or Desktop shortcut.
 4. Your encrypted session &amp; index live locally at `%LOCALAPPDATA%\CrypDriveData\`.
 
 ### Linux (Ubuntu 24.04+, Kali Linux Rolling, Linux Mint 22+, Debian 13)
-1. Download **`crypdrive_1.0.0_amd64.deb`** from Releases.
+1. Download **`crypdrive_1.0.1_amd64.deb`** from Releases.
 2. Double-click to install via Software Center / GDebi, **or** run in terminal:
    ```bash
-   sudo apt install ./crypdrive_1.0.0_amd64.deb
+   sudo apt install ./crypdrive_1.0.1_amd64.deb
    ```
    *(If you want the built-in CrypDrive Player on Linux, ensure `libvlc5` and `vlc-plugin-base` are installed — `apt install` handles dependencies automatically.)*
 3. Launch **CrypDrive** from your Applications menu or run `crypdrive`.

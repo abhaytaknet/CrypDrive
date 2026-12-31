@@ -44,7 +44,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Deb)
             packageName = "CrypDrive"
-            packageVersion = "1.0.0"
+            packageVersion = "1.0.1"
             vendor = "CrypDrive"
             description = "CrypDrive — Encrypted Personal Cloud Drive (Unofficial Telegram API client)"
             modules("java.sql", "java.naming", "java.desktop", "jdk.unsupported", "jdk.httpserver")

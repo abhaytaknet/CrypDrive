@@ -22,6 +22,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -47,7 +48,7 @@ class TdLightTelegramGateway : TelegramGateway {
     private val pendingUploads = ConcurrentHashMap<Long, PendingUpload>()
     private val pendingUploadFiles = ConcurrentHashMap<Int, PendingUpload>()
     private val earlyUploadResults = ConcurrentHashMap<Long, Result<ConfirmedUpload>>()
-    private val pendingDownloads = ConcurrentHashMap<Int, PendingDownload>()
+    private val pendingDownloads = ConcurrentHashMap<Int, CopyOnWriteArrayList<PendingDownload>>()
 
     private data class PendingUpload(
         val deferred: CompletableDeferred<ConfirmedUpload>,
@@ -348,7 +349,11 @@ class TdLightTelegramGateway : TelegramGateway {
         destinationPath: String,
         onProgress: (TransferProgress) -> Unit
     ): Long = withContext(Dispatchers.IO) {
-        val message = sendFunction<TdApi.Message>(TdApi.GetMessage(chatId, messageId))
+        val message = runCatching { sendFunction<TdApi.Message>(TdApi.GetMessage(chatId, messageId)) }
+            .getOrElse {
+                runCatching { sendFunction<TdApi.Chat>(TdApi.GetChat(chatId)) }
+                sendFunction<TdApi.Message>(TdApi.GetMessage(chatId, messageId))
+            }
         val docContent = message.content as? TdApi.MessageDocument
             ?: error("Message $messageId does not contain a document.")
 
@@ -357,13 +362,24 @@ class TdLightTelegramGateway : TelegramGateway {
             tdFile.local.path
         } else {
             val deferred = CompletableDeferred<String>()
-            pendingDownloads[tdFile.id] = PendingDownload(deferred, onProgress)
-            val started = sendFunction<TdApi.File>(TdApi.DownloadFile(tdFile.id, 1, 0, 0, false))
-            if (started.local.isDownloadingCompleted && started.local.path.isNotBlank()) {
-                pendingDownloads.remove(tdFile.id)
-                started.local.path
-            } else {
-                deferred.await()
+            val waiter = PendingDownload(deferred, onProgress)
+            val list = pendingDownloads.computeIfAbsent(tdFile.id) { CopyOnWriteArrayList() }
+            list.add(waiter)
+            try {
+                // Priority 32 = highest TDLib download priority for smooth streaming & fast downloads.
+                val started = sendFunction<TdApi.File>(TdApi.DownloadFile(tdFile.id, 32, 0, 0, false))
+                if (started.local.isDownloadingCompleted && started.local.path.isNotBlank()) {
+                    list.remove(waiter)
+                    started.local.path
+                } else {
+                    if (started.local.downloadedSize > 0L) {
+                        onProgress(TransferProgress(started.local.downloadedSize, maxOf(started.expectedSize, started.size)))
+                    }
+                    deferred.await()
+                }
+            } finally {
+                list.remove(waiter)
+                if (list.isEmpty()) pendingDownloads.remove(tdFile.id, list)
             }
         }
 
@@ -496,17 +512,16 @@ class TdLightTelegramGateway : TelegramGateway {
                         )
                     )
                 }
-                val pendingDl = pendingDownloads[file.id]
-                if (pendingDl != null) {
-                    pendingDl.onProgress(
-                        TransferProgress(
-                            transferredBytes = file.local.downloadedSize,
-                            totalBytes = maxOf(file.expectedSize, file.size)
-                        )
+                val waiters = pendingDownloads[file.id]
+                if (!waiters.isNullOrEmpty()) {
+                    val progress = TransferProgress(
+                        transferredBytes = file.local.downloadedSize,
+                        totalBytes = maxOf(file.expectedSize, file.size)
                     )
+                    waiters.forEach { it.onProgress(progress) }
                     if (file.local.isDownloadingCompleted && file.local.path.isNotBlank()) {
                         pendingDownloads.remove(file.id)
-                        pendingDl.deferred.complete(file.local.path)
+                        waiters.forEach { it.deferred.complete(file.local.path) }
                     }
                 }
             }
@@ -545,7 +560,7 @@ class TdLightTelegramGateway : TelegramGateway {
                         else -> "Desktop"
                     }
                     systemVersion = System.getProperty("os.name", "Desktop")
-                    applicationVersion = "1.0.0"
+                    applicationVersion = "1.0.1"
                 }
 
                 client?.send(params) { res ->

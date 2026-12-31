@@ -15,6 +15,7 @@ import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -40,7 +41,7 @@ class AndroidTdlibGateway : TelegramGateway {
     private val pendingUploads = ConcurrentHashMap<Long, PendingUpload>()
     private val pendingUploadFiles = ConcurrentHashMap<Int, PendingUpload>()
     private val earlyUploadResults = ConcurrentHashMap<Long, Result<ConfirmedUpload>>()
-    private val pendingDownloads = ConcurrentHashMap<Int, Pair<CompletableDeferred<String>, (TransferProgress) -> Unit>>()
+    private val pendingDownloads = ConcurrentHashMap<Int, CopyOnWriteArrayList<Pair<CompletableDeferred<String>, (TransferProgress) -> Unit>>>()
 
     override suspend fun start(
         credentials: TelegramApiCredentials,
@@ -269,7 +270,12 @@ class AndroidTdlibGateway : TelegramGateway {
         destinationPath: String,
         onProgress: (TransferProgress) -> Unit
     ): Long = withContext(Dispatchers.IO) {
-        val message = sendFunction<TdApi.Message>(TdApi.GetMessage(chatId, messageId))
+        // On a freshly QR-linked device TDLib may not have loaded the supergroup metadata yet.
+        val message = runCatching { sendFunction<TdApi.Message>(TdApi.GetMessage(chatId, messageId)) }
+            .getOrElse {
+                runCatching { sendFunction<TdApi.Chat>(TdApi.GetChat(chatId)) }
+                sendFunction<TdApi.Message>(TdApi.GetMessage(chatId, messageId))
+            }
         val docContent = message.content as? TdApi.MessageDocument
             ?: error("Message $messageId does not contain a document.")
 
@@ -278,13 +284,24 @@ class AndroidTdlibGateway : TelegramGateway {
             tdFile.local.path
         } else {
             val deferred = CompletableDeferred<String>()
-            pendingDownloads[tdFile.id] = deferred to onProgress
-            val started = sendFunction<TdApi.File>(TdApi.DownloadFile(tdFile.id, 1, 0, 0, false))
-            if (started.local.isDownloadingCompleted && started.local.path.isNotBlank()) {
-                pendingDownloads.remove(tdFile.id)
-                started.local.path
-            } else {
-                deferred.await()
+            val waiter = deferred to onProgress
+            val list = pendingDownloads.computeIfAbsent(tdFile.id) { CopyOnWriteArrayList() }
+            list.add(waiter)
+            try {
+                // Priority 32 = highest TDLib download priority so video streaming & downloads start immediately.
+                val started = sendFunction<TdApi.File>(TdApi.DownloadFile(tdFile.id, 32, 0, 0, false))
+                if (started.local.isDownloadingCompleted && started.local.path.isNotBlank()) {
+                    list.remove(waiter)
+                    started.local.path
+                } else {
+                    if (started.local.downloadedSize > 0L) {
+                        onProgress(TransferProgress(started.local.downloadedSize, maxOf(started.expectedSize, started.size)))
+                    }
+                    deferred.await()
+                }
+            } finally {
+                list.remove(waiter)
+                if (list.isEmpty()) pendingDownloads.remove(tdFile.id, list)
             }
         }
 
@@ -412,13 +429,14 @@ class AndroidTdlibGateway : TelegramGateway {
                         )
                     )
                 }
-                val entry = pendingDownloads[obj.file.id]
-                if (entry != null) {
-                    val (deferred, onProgress) = entry
-                    onProgress(TransferProgress(obj.file.local.downloadedSize, maxOf(obj.file.expectedSize, obj.file.size)))
+                val waiters = pendingDownloads[obj.file.id]
+                if (!waiters.isNullOrEmpty()) {
+                    val total = maxOf(obj.file.expectedSize, obj.file.size)
+                    val progress = TransferProgress(obj.file.local.downloadedSize, total)
+                    waiters.forEach { (_, onProgress) -> onProgress(progress) }
                     if (obj.file.local.isDownloadingCompleted && obj.file.local.path.isNotBlank()) {
                         pendingDownloads.remove(obj.file.id)
-                        deferred.complete(obj.file.local.path)
+                        waiters.forEach { (deferred, _) -> deferred.complete(obj.file.local.path) }
                     }
                 }
             }
@@ -450,7 +468,7 @@ class AndroidTdlibGateway : TelegramGateway {
                         "en",
                         "Android",
                         android.os.Build.VERSION.RELEASE ?: "Android",
-                        "1.0.0"
+                        "1.0.1"
                     )
                 ) { res ->
                     if (res is TdApi.Error) {

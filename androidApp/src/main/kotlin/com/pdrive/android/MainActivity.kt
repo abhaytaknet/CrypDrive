@@ -1,17 +1,24 @@
 package com.pdrive.android
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.core.app.NotificationCompat
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -556,18 +563,7 @@ class MainActivity : FragmentActivity() {
                         },
                         onPickUploadFiles = { pickDocumentsLauncher.launch(arrayOf("*/*")) },
                         onPickUploadFolder = { pickFolderLauncher.launch(null) },
-                        onDownloadNode = { node ->
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
-                                val target = com.pdrive.shared.security.PathSanitizer.safeChildFile(downloadsDir, node.name)
-                                runCatching { controller.downloadFile(node.id, target) }
-                                    .onSuccess {
-                                        withContext(Dispatchers.Main) {
-                                            Toast.makeText(this@MainActivity, "Downloaded to ${it.name}", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                            }
-                        },
+                        onDownloadNode = { node -> downloadNodeToPublicDownloads(controller, node) },
                         onExportAllFiles = { exportAllLauncher.launch(null) },
                         onDuplicateNode = { node ->
                             lifecycleScope.launch(Dispatchers.IO) {
@@ -748,18 +744,7 @@ class MainActivity : FragmentActivity() {
                         CrypDriveAndroidPlayerDialog(
                             controller = controller,
                             node = mediaNode,
-                            onDownload = {
-                                lifecycleScope.launch(Dispatchers.IO) {
-                                    val downloadsDir = File(filesDir, "downloads").also { it.mkdirs() }
-                                    val target = com.pdrive.shared.security.PathSanitizer.safeChildFile(downloadsDir, mediaNode.name)
-                                    runCatching { controller.downloadFile(mediaNode.id, target) }
-                                        .onSuccess {
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(this@MainActivity, "Downloaded to ${it.name}", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
-                                }
-                            },
+                            onDownload = { downloadNodeToPublicDownloads(controller, mediaNode) },
                             onDismiss = {
                                 playingMediaNode.value = null
                                 localCacheBytes.longValue = computeAndroidLocalCacheBytes(filesDir)
@@ -1210,6 +1195,98 @@ class MainActivity : FragmentActivity() {
         return (before - computeAndroidLocalCacheBytes(baseDir)).coerceAtLeast(0L)
     }
 
+    private fun downloadNodeToPublicDownloads(controller: DriveSessionController, node: Nodes) {
+        requestNotificationPermissionIfNeeded()
+        lifecycleScope.launch(Dispatchers.IO) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@MainActivity, "Downloading '${node.name}' to Downloads/CrypDrive…", Toast.LENGTH_SHORT).show()
+            }
+            val tmpDir = File(cacheDir, "download_tmp").also { it.mkdirs() }
+            val safeName = com.pdrive.shared.security.PathSanitizer.sanitizeFileName(node.name)
+            val tmpPlain = com.pdrive.shared.security.PathSanitizer.safeChildFile(tmpDir, "${System.currentTimeMillis()}_$safeName")
+            try {
+                controller.downloadFile(node.id, tmpPlain)
+                val mime = node.mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                val (displayPath, savedUri) = saveToPublicDownloads(tmpPlain, safeName, mime)
+                postDownloadCompleteNotification(safeName, displayPath, savedUri, mime)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Saved to $displayPath", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                tmpPlain.delete()
+            }
+        }
+    }
+
+    private fun saveToPublicDownloads(sourceFile: File, displayName: String, mime: String): Pair<String, Uri?> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/CrypDrive")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create file in Downloads/CrypDrive")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: error("Could not open Downloads/CrypDrive output stream")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                val actualName = resolveDisplayName(uri) ?: displayName
+                return "Downloads/CrypDrive/$actualName" to uri
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw t
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "CrypDrive")
+                .also { it.mkdirs() }
+            val dest = com.pdrive.shared.security.PathSanitizer.safeChildFile(dir, displayName)
+            sourceFile.copyTo(dest, overwrite = true)
+            MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), arrayOf(mime), null)
+            return "Downloads/CrypDrive/${dest.name}" to null
+        }
+    }
+
+    private fun postDownloadCompleteNotification(fileName: String, displayPath: String, contentUri: Uri?, mime: String) {
+        val channelId = "crypdrive_downloads"
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.getNotificationChannel(channelId) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Downloads", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+        }
+        val builder = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Downloaded: $fileName")
+            .setContentText("Saved to $displayPath")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("Saved to $displayPath"))
+            .setAutoCancel(true)
+        if (contentUri != null) {
+            val openIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val pending = android.app.PendingIntent.getActivity(
+                this,
+                fileName.hashCode(),
+                openIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.setContentIntent(pending)
+        }
+        runCatching { manager.notify(fileName.hashCode() and 0x7FFFFFFF, builder.build()) }
+    }
+
     private fun resolveDisplayName(uri: Uri): String? {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
@@ -1247,12 +1324,42 @@ class MainActivity : FragmentActivity() {
         // 0 = Device Key Only (Biometric, No Password), 1 = Custom Password, 2 = Recovery Code
         var vaultSetupMode by remember { mutableIntStateOf(if (biometricReady) 0 else 1) }
         var activeChannel by remember { mutableStateOf<StorageChannel?>(null) }
-        var statusLog by remember { mutableStateOf("Scan a QR from your computer, or connect your own Telegram API easily below.") }
+        var statusLog by remember { mutableStateOf("") }
         var busy by remember { mutableStateOf(false) }
+        var checkingExistingVault by remember { mutableStateOf(false) }
+        var detectedExistingVault by remember { mutableStateOf<VaultHeader?>(null) }
+        var detectedChannel by remember { mutableStateOf<StorageChannel?>(null) }
         var lanSasCode by remember { mutableStateOf<String?>(null) }
         var lanPairingBusy by remember { mutableStateOf(false) }
         var showWebViewHelper by remember { mutableStateOf(false) }
         val activeLan = pendingLanPairing.value
+
+        // Automatically detect an existing CrypDrive vault as soon as Telegram login completes
+        LaunchedEffect(authState) {
+            if (authState == AuthState.Ready && detectedExistingVault == null && !checkingExistingVault) {
+                checkingExistingVault = true
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val cleanTitle = channelTitle.trim().ifBlank { "Personal Cloud Vault" }
+                        val ch = initialConfig.channelChatId?.let { gateway.getPrivateStorageChannel(it) }
+                            ?: gateway.findPrivateStorageChannel(cleanTitle)
+                        if (ch != null) {
+                            val tmpDir = File(appFilesDir, "tmp").also { it.mkdirs() }
+                            val hdr = VaultRestoreService.fetchLatestVaultHeaderOrNull(gateway, ch.chatId, tmpDir)
+                            if (hdr != null) {
+                                withContext(Dispatchers.Main) {
+                                    detectedChannel = ch
+                                    activeChannel = ch
+                                    detectedExistingVault = hdr
+                                    vaultSetupMode = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                checkingExistingVault = false
+            }
+        }
 
         fun readAndApplyApiFromClipboard(overwriteExisting: Boolean): String? {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
@@ -1321,31 +1428,44 @@ class MainActivity : FragmentActivity() {
                 modifier = Modifier
                     .fillMaxSize()
                     .safeDrawingPadding()
-                    .padding(20.dp)
+                    .padding(horizontal = 22.dp, vertical = 20.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                // Clean, minimal header (no wall of text!)
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     androidx.compose.foundation.Image(
                         painter = androidx.compose.ui.res.painterResource(R.drawable.crypdrive_logo),
                         contentDescription = "CrypDrive logo",
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(60.dp)
                     )
                     Text(
                         text = "CrypDrive",
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold
                     )
+                    Text(
+                        text = "Private encrypted cloud backed by your Telegram",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                Text(
-                    text = "Unofficial client using the Telegram API (not affiliated with Telegram).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text("Status: ${authState::class.simpleName}", fontWeight = FontWeight.SemiBold)
-                        Text(statusLog, style = MaterialTheme.typography.bodyMedium)
+
+                // Show compact inline notice ONLY when there is an active message/error
+                if (statusLog.isNotBlank()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = statusLog,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(12.dp)
+                        )
                     }
                 }
 
@@ -1353,7 +1473,7 @@ class MainActivity : FragmentActivity() {
                     AuthState.Disconnected, AuthState.Closed -> {
                         Button(
                             enabled = !busy,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                             onClick = {
                                 hasCameraPermission.value = ContextCompat.checkSelfPermission(
                                     this@MainActivity,
@@ -1364,67 +1484,80 @@ class MainActivity : FragmentActivity() {
                                 }
                                 showQrScanner.value = true
                             }
-                        ) { Text("Scan QR from PC / Phone") }
-                        HorizontalDivider()
+                        ) { Text("Scan QR Code to Link Device") }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(Modifier.weight(1f))
+                            Text("OR", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            HorizontalDivider(Modifier.weight(1f))
+                        }
+
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("No computer? Easy 3-Step Self-API Setup", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Text("1. Open my.telegram.org (in Browser or In-App Helper) and log in with your own Telegram phone.", style = MaterialTheme.typography.bodySmall)
-                                Text("2. Open 'API development tools' and copy your api_id & api_hash (or tap Capture inside In-App Helper).", style = MaterialTheme.typography.bodySmall)
-                                Text("3. Return here — CrypDrive auto-fills both fields, or tap 'Paste & Auto-Fill'.", style = MaterialTheme.typography.bodySmall)
+                                Text("Connect Your Telegram API (1 min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text("1. Tap Open below & sign in at my.telegram.org.", style = MaterialTheme.typography.bodySmall)
+                                Text("2. Open API tools & copy api_id + api_hash.", style = MaterialTheme.typography.bodySmall)
+                                Text("3. Return here — fields auto-fill automatically.", style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.height(4.dp))
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
+                                    FilledTonalButton(
                                         modifier = Modifier.weight(1f),
                                         onClick = { showWebViewHelper = true }
-                                    ) { Text("In-App Helper") }
+                                    ) { Text("In-App") }
                                     OutlinedButton(
                                         modifier = Modifier.weight(1f),
                                         onClick = {
                                             runCatching {
                                                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org/apps")))
-                                                statusLog = "Opened my.telegram.org/apps in browser. Copy your keys and return here!"
+                                                statusLog = "Copy your keys from my.telegram.org and come back."
                                             }.onFailure { err ->
                                                 statusLog = "Could not open browser: ${err.message}"
                                             }
                                         }
-                                    ) { Text("Open Browser") }
+                                    ) { Text("Browser") }
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            statusLog = readAndApplyApiFromClipboard(overwriteExisting = true)
+                                                ?: "Copy api_id & api_hash from my.telegram.org first."
+                                        }
+                                    ) { Text("Paste") }
                                 }
-                                OutlinedButton(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    onClick = {
-                                        statusLog = readAndApplyApiFromClipboard(overwriteExisting = true)
-                                            ?: "No api_id or 32-char api_hash found in clipboard. Copy from my.telegram.org first."
-                                    }
-                                ) { Text("Paste & Auto-Fill from Clipboard") }
                             }
                         }
                         OutlinedTextField(
                             value = apiIdText,
                             onValueChange = { apiIdText = it },
-                            label = { Text("Telegram api_id") },
+                            label = { Text("api_id") },
+                            singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = apiHashText,
                             onValueChange = { apiHashText = it },
-                            label = { Text("Telegram api_hash") },
+                            label = { Text("api_hash") },
+                            singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth()
                         )
                         Button(
                             enabled = !busy,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                             onClick = {
                                 val creds = TelegramApiCredentials(apiIdText.trim().toIntOrNull() ?: 0, apiHashText.trim())
                                 if (!creds.isValid) {
-                                    statusLog = "Invalid api_id or api_hash."
+                                    statusLog = "Enter a valid api_id and 32-char api_hash."
                                     return@Button
                                 }
                                 busy = true
+                                statusLog = "Connecting to Telegram…"
                                 scope.launch(Dispatchers.IO) {
                                     val (cfgWithKey, dbKey) = configStore.getOrCreateTdlibDbKey(
                                         initialConfig.copy(apiId = creds.apiId, apiHash = creds.apiHash)
@@ -1440,14 +1573,21 @@ class MainActivity : FragmentActivity() {
                                         )
                                         gateway.start(creds, paths, dbKey)
                                     } catch (e: Exception) {
-                                        setLog("Start failed: ${e.message}")
+                                        setLog("Connection failed: ${e.message}")
                                     } finally {
                                         dbKey.zeroize()
                                         setBusy(false)
                                     }
                                 }
                             }
-                        ) { Text("Connect to Telegram") }
+                        ) { Text("Continue") }
+
+                        Text(
+                            text = "Keys stay on your device only • Unofficial Telegram client",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 4.dp)
+                        )
                     }
 
                     AuthState.WaitingPhoneNumber -> {
@@ -1598,76 +1738,95 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
                         }
-                        OutlinedTextField(
-                            value = channelTitle,
-                            onValueChange = { channelTitle = it },
-                            label = { Text("Private Storage Channel") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text("Protect your encrypted vault:", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (biometricReady) {
-                                FilterChip(
-                                    selected = vaultSetupMode == 0,
-                                    onClick = { vaultSetupMode = 0 },
-                                    label = { Text("Device Key (No Password)") }
-                                )
-                            }
-                            FilterChip(
-                                selected = vaultSetupMode == 1,
-                                onClick = { vaultSetupMode = 1 },
-                                label = { Text("Custom Password") }
-                            )
-                            FilterChip(
-                                selected = vaultSetupMode == 2,
-                                onClick = { vaultSetupMode = 2 },
-                                label = { Text("Recovery Code") }
-                            )
-                        }
-                        when (vaultSetupMode) {
-                            0 -> Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
-                                modifier = Modifier.fillMaxWidth()
+                        if (checkingExistingVault) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Generates a random 256-bit key protected by your fingerprint/Android Keystore. No password to remember! You will save a one-time Paper Recovery Code for backup or can add a password later in Settings.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.padding(12.dp)
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text("Checking for your existing vault…", style = MaterialTheme.typography.bodySmall)
+                            }
+                        } else if (detectedExistingVault != null || activeLan != null) {
+                            // Streamlined existing/paired vault unlock — NO redundant channel/mode clutter!
+                            Text(
+                                text = if (detectedChannel != null) "Vault Found: ${detectedChannel!!.title}" else "Unlock Your CrypDrive Vault",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (activeLan != null) "Approve on your host device or enter your vault password." else "Enter your vault password to open your files.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (vaultSetupMode == 2) {
+                                OutlinedTextField(
+                                    value = recoveryCodeInput,
+                                    onValueChange = { recoveryCodeInput = it },
+                                    label = { Text("Recovery Code") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                OutlinedTextField(
+                                    value = vaultPassword,
+                                    onValueChange = { vaultPassword = it },
+                                    label = { Text("Vault Password") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                             }
-                            1 -> {
+                            TextButton(
+                                onClick = { vaultSetupMode = if (vaultSetupMode == 2) 1 else 2 },
+                                contentPadding = PaddingValues(0.dp)
+                            ) {
+                                Text(if (vaultSetupMode == 2) "Use Vault Password instead" else "Forgot password? Use Recovery Code")
+                            }
+                        } else {
+                            // Brand-new vault setup (clean & minimal)
+                            Text("Create Your Encrypted Vault", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (biometricReady) {
+                                    FilterChip(
+                                        selected = vaultSetupMode == 0,
+                                        onClick = { vaultSetupMode = 0 },
+                                        label = { Text("Fingerprint (Easy)") }
+                                    )
+                                }
+                                FilterChip(
+                                    selected = vaultSetupMode == 1,
+                                    onClick = { vaultSetupMode = 1 },
+                                    label = { Text("Password") }
+                                )
+                            }
+                            if (vaultSetupMode == 0) {
+                                Text(
+                                    "Opens with your fingerprint — no password to remember.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
                                 OutlinedTextField(
                                     value = vaultPassword,
                                     onValueChange = { vaultPassword = it },
                                     label = { Text("Vault Password (12+ chars)") },
+                                    singleLine = true,
                                     visualTransformation = PasswordVisualTransformation(),
                                     modifier = Modifier.fillMaxWidth()
                                 )
-                                if (vaultPassword.isNotEmpty() && vaultPassword.length < 12) {
-                                    Text(
-                                        text = "Enter at least 12 characters (${vaultPassword.length}/12).",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
                             }
-                            else -> OutlinedTextField(
-                                value = recoveryCodeInput,
-                                onValueChange = { recoveryCodeInput = it },
-                                label = { Text("Paper Recovery Code") },
-                                modifier = Modifier.fillMaxWidth()
-                            )
                         }
                         Button(
-                            enabled = !busy && when (vaultSetupMode) {
+                            enabled = !busy && !checkingExistingVault && when (vaultSetupMode) {
                                 0 -> biometricReady
-                                1 -> vaultPassword.length >= 12
+                                1 -> if (detectedExistingVault != null || activeLan != null) vaultPassword.isNotBlank() else vaultPassword.length >= 12
                                 else -> recoveryCodeInput.isNotBlank()
                             },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                             onClick = {
                                 busy = true
                                 val selectedMode = vaultSetupMode
@@ -1831,10 +1990,11 @@ class MainActivity : FragmentActivity() {
                             }
                         ) {
                             Text(
-                                when (vaultSetupMode) {
-                                    0 -> "Create Vault with Device Key"
-                                    2 -> "Restore Vault"
-                                    else -> "Open / Create Encrypted Vault"
+                                when {
+                                    detectedExistingVault != null || activeLan != null -> "Unlock Vault"
+                                    vaultSetupMode == 0 -> "Create Vault"
+                                    vaultSetupMode == 2 -> "Restore Vault"
+                                    else -> "Create Encrypted Vault"
                                 }
                             )
                         }

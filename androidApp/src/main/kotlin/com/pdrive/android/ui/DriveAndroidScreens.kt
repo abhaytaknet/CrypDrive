@@ -99,16 +99,9 @@ fun AndroidRecoveryCodeScreen(
     recoveryCode: RecoveryCode,
     onVerified: () -> Unit
 ) {
+    val context = LocalContext.current
     val displayString = remember(recoveryCode) { recoveryCode.toDisplayString() }
-    val groups = remember(displayString) { displayString.split("-") }
-    val checkIndices = remember(groups) {
-        val pool = (1..groups.size).shuffled()
-        listOf(pool[0], pool[1]).sorted()
-    }
-    var firstInput by remember { mutableStateOf("") }
-    var secondInput by remember { mutableStateOf("") }
-    var acknowledged by remember { mutableStateOf(false) }
-    var verifyError by remember { mutableStateOf<String?>(null) }
+    var copied by remember { mutableStateOf(false) }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
@@ -117,63 +110,46 @@ fun AndroidRecoveryCodeScreen(
                 .safeDrawingPadding()
                 .padding(24.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.Center
         ) {
             Text(
-                text = "Save Your Paper Recovery Code",
+                text = "Backup Recovery Code",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold
             )
+            Spacer(Modifier.height(8.dp))
             Text(
-                text = "Shown ONCE. If you forget your vault password, this code is the ONLY way to recover your files. Write it down safely offline.",
+                text = "Save this code somewhere safe (only needed if you forget your password or lose all devices).",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                Text(
-                    text = displayString,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(16.dp)
-                )
-            }
-            Text(
-                text = "Confirm by entering group #${checkIndices[0]} and group #${checkIndices[1]}:",
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.SemiBold
-            )
-            OutlinedTextField(
-                value = firstInput,
-                onValueChange = { firstInput = it; verifyError = null },
-                label = { Text("Group #${checkIndices[0]}") },
-                singleLine = true,
+            Spacer(Modifier.height(16.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                 modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = secondInput,
-                onValueChange = { secondInput = it; verifyError = null },
-                label = { Text("Group #${checkIndices[1]}") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = acknowledged, onCheckedChange = { acknowledged = it })
-                Text("I wrote down this recovery code safely.", style = MaterialTheme.typography.bodySmall)
-            }
-            if (!verifyError.isNullOrBlank()) {
-                Text(verifyError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-            Button(
-                enabled = acknowledged && firstInput.isNotBlank() && secondInput.isNotBlank(),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                onClick = {
-                    val ok = recoveryCode.verifyGroups(
-                        mapOf(checkIndices[0] to firstInput.trim(), checkIndices[1] to secondInput.trim())
-                    )
-                    if (ok) onVerified() else verifyError = "Entered groups do not match."
-                }
             ) {
-                Text("Confirm & Open Drive")
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = displayString,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedButton(onClick = {
+                        copyTextAndroid(context, "CrypDrive Recovery Code", displayString)
+                        copied = true
+                    }) {
+                        Text(if (copied) "Copied!" else "Copy Code")
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+            Button(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                shape = RoundedCornerShape(14.dp),
+                onClick = onVerified
+            ) {
+                Text("Continue to CrypDrive", fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -1219,66 +1195,56 @@ fun DriveMainScreen(
         }
     }
 
-    // Account Sheet (Google Drive avatar popup)
+    // Minimal Account Popup (Avatar button ONLY shows Telegram account, Rename, Lock, Sign Out —
+    // navigation/Settings/QR/About live cleanly inside the left menu drawer with zero duplication!)
     if (showAccountDialog) {
         AlertDialog(
             onDismissRequest = { showAccountDialog = false },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.size(48.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(initialLetter, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(initialLetter, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                     }
                     Column(Modifier.weight(1f)) {
                         Text(accountDisplayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val sub = buildString {
-                            if (telegramAccountName.isNotBlank()) append("Telegram: $telegramAccountName")
+                        val handleText = buildString {
+                            if (telegramAccountName.isNotBlank()) append(telegramAccountName)
                             if (telegramUsername.isNotBlank()) {
                                 if (isNotEmpty()) append(" • ")
                                 append("@$telegramUsername")
                             }
                             if (isEmpty()) append("Linked Telegram account")
                         }
-                        Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(handleText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { showAccountDialog = false; showEditAccountDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { showAccountDialog = false; showEditAccountDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Icon(Icons.Filled.Edit, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Edit Display Name")
+                        Text("Change Display Name")
                     }
-                    OutlinedButton(onClick = { showAccountDialog = false; onLinkOtherDevice() }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Filled.QrCode2, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Link Another Device (QR)")
-                    }
-                    OutlinedButton(onClick = { showAccountDialog = false; showStorageDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Filled.Cloud, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Storage (${formatBytes(state.storageUsedBytes)})")
-                    }
-                    OutlinedButton(onClick = { showAccountDialog = false; showSettingsDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Filled.Settings, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Settings")
-                    }
-                    OutlinedButton(onClick = { showAccountDialog = false; showAboutDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Filled.Info, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("About CrypDrive")
-                    }
-                    HorizontalDivider()
-                    Button(onClick = { showAccountDialog = false; onLockNow() }, modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    Button(
+                        onClick = { showAccountDialog = false; onLockNow() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Icon(Icons.Filled.Lock, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Lock Vault Now")
+                        Text("Lock Vault")
                     }
-                    TextButton(onClick = { showAccountDialog = false; confirmSignOut = true }, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(
+                        onClick = { showAccountDialog = false; confirmSignOut = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text("Sign Out / Switch Account", color = MaterialTheme.colorScheme.error)
                     }
                 }
@@ -1346,7 +1312,7 @@ fun DriveMainScreen(
                     )
                     Column {
                         Text("About CrypDrive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        Text("v1.0.0 • Android", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("v1.0.1 • Android", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             },
@@ -1610,7 +1576,7 @@ fun DriveMainScreen(
                     OutlinedButton(
                         onClick = { showSettingsDialog = false; onCheckForUpdates() },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    ) { Text("Check for Updates (v1.0.0)") }
+                    ) { Text("Check for Updates (v1.0.1)") }
                     OutlinedButton(
                         onClick = { showSettingsDialog = false; showAboutDialog = true },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)

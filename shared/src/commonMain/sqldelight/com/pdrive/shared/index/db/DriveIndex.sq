@@ -41,6 +41,18 @@ CREATE TABLE IF NOT EXISTS chunks (
     FOREIGN KEY (version_id) REFERENCES versions(id) ON DELETE CASCADE
 );
 
+-- In-progress confirmed upload chunks staged by transfer_id (avoids FK violation
+-- against versions(id) before the file finishes uploading and its journal entry runs).
+CREATE TABLE IF NOT EXISTS transfer_chunks (
+    transfer_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    cipher_size INTEGER NOT NULL,
+    cipher_hash BLOB NOT NULL,
+    PRIMARY KEY (transfer_id, chunk_index),
+    FOREIGN KEY (transfer_id) REFERENCES transfers(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS journal (
     op_id TEXT NOT NULL PRIMARY KEY,
     message_id INTEGER NOT NULL UNIQUE,
@@ -197,6 +209,16 @@ WHERE v.node_id = ?;
 
 deleteChunksForVersion:
 DELETE FROM chunks WHERE version_id = ?;
+
+insertTransferChunk:
+INSERT OR REPLACE INTO transfer_chunks(transfer_id, chunk_index, message_id, cipher_size, cipher_hash)
+VALUES (?, ?, ?, ?, ?);
+
+selectTransferChunks:
+SELECT * FROM transfer_chunks WHERE transfer_id = ? ORDER BY chunk_index ASC;
+
+deleteTransferChunks:
+DELETE FROM transfer_chunks WHERE transfer_id = ?;
 
 deleteChunksForNode:
 DELETE FROM chunks WHERE version_id IN (SELECT id FROM versions WHERE node_id = ?);

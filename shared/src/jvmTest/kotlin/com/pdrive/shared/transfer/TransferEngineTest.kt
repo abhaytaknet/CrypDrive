@@ -150,6 +150,31 @@ class TransferEngineTest {
     }
 
     @Test
+    fun `upload succeeds with strict foreign_keys enforcement on active connection`(@TempDir tempDir: Path) = runTest {
+        val vault = VaultKeyManager.createVault("fk-check-pass".toCharArray(), memoryKiB = 16_384, iterations = 2, parallelism = 2)
+        val dbKey = VaultKeyManager.deriveIndexDbKeyHex(vault.masterKey, vault.header.vaultId)
+        val dbFile = tempDir.resolve("fk_test.db").toFile()
+        val tmpDir = tempDir.resolve("tmp").toFile()
+        val gateway = InMemoryChannelGateway()
+        val (driver, repo) = openRepo(dbFile, dbKey)
+        try {
+            // Explicitly enforce foreign_keys on the exact connection used by TransferEngine (mirrors AndroidSqliteDriver)
+            driver.execute(null, "PRAGMA foreign_keys = ON;", 0)
+            val engine = TransferEngine(gateway, repo, vault.masterKey, vault.header.vaultId, -100999L, tmpDir, 16_384L, 4_096)
+            val src = tempDir.resolve("movie_sample.bin").toFile().apply { writeBytes(CryptoPrimitives.randomBytes(40_000)) }
+            val q = engine.enqueueUpload(src, parentId = null) as EnqueueResult.Queued
+            val res = engine.processNextTransfer()
+            assertTrue(res is TransferOutcome.Completed, "Upload must not fail with FK constraint 787! Got: $res")
+            assertEquals(0, repo.getTransferChunks(q.transferId).size, "Staging transfer_chunks must be cleared on completion")
+            assertEquals(3, repo.getChunksForVersion(repo.getLatestVersion((res as TransferOutcome.Completed).nodeId)!!.id).size)
+        } finally {
+            driver.close()
+            vault.masterKey.close()
+            vault.recoveryCode.close()
+        }
+    }
+
+    @Test
     fun `multi-chunk upload survives forced crash and resumes from last confirmed chunk without re-uploading`(@TempDir tempDir: Path) = runTest {
         val vault = VaultKeyManager.createVault("engine-test-pass".toCharArray(), memoryKiB = 16_384, iterations = 2, parallelism = 2)
         val dbKey = VaultKeyManager.deriveIndexDbKeyHex(vault.masterKey, vault.header.vaultId)

@@ -20,6 +20,10 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Legacy Android 8-9 public Downloads/CrypDrive write permission (API 29+ uses MediaStore.Downloads with no permission) -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <!-- WorkManager foreground/expedited transfer notifications -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

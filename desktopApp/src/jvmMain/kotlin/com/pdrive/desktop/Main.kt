@@ -536,8 +536,9 @@ fun main() = application {
                                     }
                                 } else if (entry.isFile) {
                                     val mime = runCatching { Files.probeContentType(entry.toPath()) }.getOrNull()
-                                    ctrl.enqueueFileUpload(file = entry, mime = mime)
-                                    queuedFiles++
+                                    runCatching { ctrl.enqueueFileUpload(file = entry, mime = mime) }
+                                        .onSuccess { queuedFiles++ }
+                                        .onFailure { err -> setBanner("Upload failed on ${entry.name}: ${err.message}") }
                                 }
                             }
                             if (queuedFiles > 0 || createdFolders > 0) {
@@ -893,12 +894,17 @@ fun main() = application {
                             scope.launch(Dispatchers.IO) {
                                 val chosen = DesktopDragAndDrop.pickFilesForUpload(window)
                                 if (chosen.isNotEmpty()) {
+                                    var queued = 0
                                     for (f in chosen) {
                                         val mime = runCatching { Files.probeContentType(f.toPath()) }.getOrNull()
-                                        controller.enqueueFileUpload(file = f, mime = mime)
+                                        runCatching { controller.enqueueFileUpload(file = f, mime = mime) }
+                                            .onSuccess { queued++ }
+                                            .onFailure { err -> setBanner("Upload failed on ${f.name}: ${err.message}") }
                                     }
-                                    setBanner("Queued ${chosen.size} file(s) for encrypted upload.")
-                                    withContext(Dispatchers.Main) { triggerQueueDrain(controller) }
+                                    if (queued > 0) {
+                                        setBanner("Queued $queued file(s) for encrypted upload.")
+                                        withContext(Dispatchers.Main) { triggerQueueDrain(controller) }
+                                    }
                                 }
                             }
                         },
@@ -1357,13 +1363,44 @@ private fun DesktopOnboardingScreen(
     var vaultSetupMode by remember { mutableIntStateOf(if (dpapiAvailable) 0 else 1) }
     var rememberDevice by remember { mutableStateOf(true) }
     var activeChannel by remember { mutableStateOf<StorageChannel?>(null) }
-    var statusLog by remember { mutableStateOf("One-time setup: connect your own Telegram API once, or pair from another device.") }
+    var statusLog by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var showPairFromDeviceDialog by remember { mutableStateOf(false) }
     var pendingLanPairing by remember { mutableStateOf<LanPairingDescriptor?>(null) }
     var pairedChannelChatId by remember { mutableStateOf<Long?>(initialConfig.channelChatId) }
     var lanSasCode by remember { mutableStateOf<String?>(null) }
     var lanPairingBusy by remember { mutableStateOf(false) }
+    var checkingExistingVault by remember { mutableStateOf(false) }
+    var detectedExistingVault by remember { mutableStateOf<VaultHeader?>(null) }
+    var detectedChannel by remember { mutableStateOf<StorageChannel?>(null) }
+
+    // Automatically detect an existing CrypDrive vault as soon as Telegram login completes
+    LaunchedEffect(authState) {
+        if (authState == AuthState.Ready && detectedExistingVault == null && !checkingExistingVault) {
+            checkingExistingVault = true
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val cleanTitle = channelTitle.trim().ifBlank { "Personal Cloud Vault" }
+                    val ch = pairedChannelChatId?.let { gateway.getPrivateStorageChannel(it) }
+                        ?: initialConfig.channelChatId?.let { gateway.getPrivateStorageChannel(it) }
+                        ?: gateway.findPrivateStorageChannel(cleanTitle)
+                    if (ch != null) {
+                        val tmpDir = File(baseDir, "tmp").also { it.mkdirs() }
+                        val hdr = VaultRestoreService.fetchLatestVaultHeaderOrNull(gateway, ch.chatId, tmpDir)
+                        if (hdr != null) {
+                            withContext(Dispatchers.Main) {
+                                detectedChannel = ch
+                                activeChannel = ch
+                                detectedExistingVault = hdr
+                                vaultSetupMode = 1
+                            }
+                        }
+                    }
+                }
+            }
+            checkingExistingVault = false
+        }
+    }
 
     suspend fun setLog(msg: String) = withContext(Dispatchers.Main) { statusLog = msg }
     suspend fun setBusy(flag: Boolean) = withContext(Dispatchers.Main) { busy = flag }
@@ -1466,41 +1503,52 @@ private fun DesktopOnboardingScreen(
                     modifier = Modifier.padding(28.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         DesktopBrandAssets.windowIconBitmap?.let { logo ->
-                            Image(bitmap = logo, contentDescription = "CrypDrive logo", modifier = Modifier.size(44.dp))
+                            Image(bitmap = logo, contentDescription = "CrypDrive logo", modifier = Modifier.size(56.dp))
                         }
                         Text("CrypDrive", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Private encrypted cloud backed by your Telegram",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    Text(
-                        text = "Unofficial client using the Telegram API (not affiliated with Telegram). End-to-end encrypted before upload. Bring your own Telegram API keys.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text("Auth State: ${authState::class.simpleName}", fontWeight = FontWeight.SemiBold)
-                            Text(statusLog, style = MaterialTheme.typography.bodySmall)
+                    if (statusLog.isNotBlank()) {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                            Text(statusLog, style = MaterialTheme.typography.bodySmall, modifier = Modifier.fillMaxWidth().padding(12.dp))
                         }
                     }
 
                     when (val state = authState) {
                         AuthState.Disconnected, AuthState.Closed -> {
-                            OutlinedButton(
+                            Button(
                                 enabled = !busy,
-                                modifier = Modifier.fillMaxWidth().height(42.dp),
+                                modifier = Modifier.fillMaxWidth().height(44.dp),
                                 onClick = { showPairFromDeviceDialog = true }
-                            ) { Text("Pair from Another Device (QR / Setup Code)") }
-                            HorizontalDivider()
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                            ) { Text("Link from Another Device (QR / Code)") }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("Easy 3-Step Self-API Setup (Free & Private)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                    Text("1. Click 'Open my.telegram.org' and log in with your Telegram phone.", style = MaterialTheme.typography.bodySmall)
-                                    Text("2. Open 'API development tools', copy the page (Ctrl+A, Ctrl+C) or api_id / api_hash.", style = MaterialTheme.typography.bodySmall)
-                                    Text("3. Switch back here — CrypDrive auto-fills both fields, or click 'Paste & Auto-Fill'.", style = MaterialTheme.typography.bodySmall)
+                                HorizontalDivider(Modifier.weight(1f))
+                                Text("OR", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                HorizontalDivider(Modifier.weight(1f))
+                            }
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text("Connect Your Telegram API (1 min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text("1. Click Open my.telegram.org & sign in with Telegram.", style = MaterialTheme.typography.bodySmall)
+                                    Text("2. Open API tools & copy api_id + api_hash.", style = MaterialTheme.typography.bodySmall)
+                                    Text("3. Return here — fields auto-fill automatically.", style = MaterialTheme.typography.bodySmall)
                                     Spacer(Modifier.height(4.dp))
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Button(
@@ -1684,65 +1732,78 @@ private fun DesktopOnboardingScreen(
                                     }
                                 }
                             }
-                            OutlinedTextField(value = channelTitle, onValueChange = { channelTitle = it }, label = { Text("Private Storage Channel Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                            Text("Choose how to protect your encrypted vault:", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (dpapiAvailable) {
-                                    FilterChip(
-                                        selected = vaultSetupMode == 0,
-                                        onClick = { vaultSetupMode = 0 },
-                                        label = { Text("Windows Key (No Password)") }
-                                    )
-                                }
-                                FilterChip(
-                                    selected = vaultSetupMode == 1,
-                                    onClick = { vaultSetupMode = 1 },
-                                    label = { Text("Custom Password") }
-                                )
-                                FilterChip(
-                                    selected = vaultSetupMode == 2,
-                                    onClick = { vaultSetupMode = 2 },
-                                    label = { Text("Recovery Code") }
-                                )
-                            }
-
-                            when (vaultSetupMode) {
-                                0 -> Card(
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                            if (checkingExistingVault) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text("Quick Start — Windows Key Only", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                        Text(
-                                            "Generates a random 256-bit key protected by your Windows account (DPAPI). Opens automatically without typing a password. You will save a one-time Paper Recovery Code for phone/backup access or can set a password later in Settings.",
-                                            style = MaterialTheme.typography.bodySmall
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Checking for your existing vault…", style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else if (detectedExistingVault != null || activeLan != null) {
+                                Text(
+                                    text = if (detectedChannel != null) "Vault Found: ${detectedChannel!!.title}" else "Unlock Your CrypDrive Vault",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (activeLan != null) "Approve on your host device or enter your vault password." else "Enter your vault password to open your files.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (vaultSetupMode == 2) {
+                                    OutlinedTextField(value = recoveryCodeInput, onValueChange = { recoveryCodeInput = it }, label = { Text("Recovery Code") }, modifier = Modifier.fillMaxWidth())
+                                } else {
+                                    OutlinedTextField(value = vaultPassword, onValueChange = { vaultPassword = it }, label = { Text("Vault Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                                }
+                                TextButton(
+                                    onClick = { vaultSetupMode = if (vaultSetupMode == 2) 1 else 2 },
+                                    contentPadding = PaddingValues(0.dp)
+                                ) {
+                                    Text(if (vaultSetupMode == 2) "Use Vault Password instead" else "Forgot password? Use Recovery Code")
+                                }
+                            } else {
+                                Text("Create Your Encrypted Vault", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (dpapiAvailable) {
+                                        FilterChip(
+                                            selected = vaultSetupMode == 0,
+                                            onClick = { vaultSetupMode = 0 },
+                                            label = { Text("Windows Key (Easy)") }
                                         )
                                     }
+                                    FilterChip(
+                                        selected = vaultSetupMode == 1,
+                                        onClick = { vaultSetupMode = 1 },
+                                        label = { Text("Password") }
+                                    )
                                 }
-                                1 -> {
-                                    OutlinedTextField(value = vaultPassword, onValueChange = { vaultPassword = it }, label = { Text("Vault Password (12+ chars for new vault)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                                    if (vaultPassword.isNotEmpty() && vaultPassword.length < 12) {
-                                        Text("Use at least 12 characters (${vaultPassword.length}/12).", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                                else -> {
-                                    OutlinedTextField(value = recoveryCodeInput, onValueChange = { recoveryCodeInput = it }, label = { Text("Paper Recovery Code (XXXX-XXXX-...)") }, modifier = Modifier.fillMaxWidth())
+                                if (vaultSetupMode == 0) {
+                                    Text(
+                                        "Opens automatically on this PC — no password to remember.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    OutlinedTextField(value = vaultPassword, onValueChange = { vaultPassword = it }, label = { Text("Vault Password (12+ chars)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                                 }
                             }
 
                             if (dpapiAvailable && vaultSetupMode != 0) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(checked = rememberDevice, onCheckedChange = { rememberDevice = it })
-                                    Text("Open automatically without password next time (Windows DPAPI)", style = MaterialTheme.typography.bodySmall)
+                                    Text("Remember this PC (open automatically next time)", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                             Button(
-                                enabled = !busy && when (vaultSetupMode) {
+                                enabled = !busy && !checkingExistingVault && when (vaultSetupMode) {
                                     0 -> dpapiAvailable
-                                    1 -> vaultPassword.length >= 12
+                                    1 -> if (detectedExistingVault != null || activeLan != null) vaultPassword.isNotBlank() else vaultPassword.length >= 12
                                     else -> recoveryCodeInput.isNotBlank()
                                 },
                                 modifier = Modifier.fillMaxWidth().height(46.dp),
@@ -1759,6 +1820,7 @@ private fun DesktopOnboardingScreen(
                                         var generatedPwChars: CharArray? = null
                                         try {
                                             val channel = activeChannel
+                                                ?: pairedChannelChatId?.let { gateway.getPrivateStorageChannel(it) }
                                                 ?: initialConfig.channelChatId?.let { gateway.getPrivateStorageChannel(it) }
                                                 ?: gateway.findPrivateStorageChannel(cleanTitle)
                                                 ?: gateway.createPrivateStorageChannel(cleanTitle)
@@ -1865,10 +1927,11 @@ private fun DesktopOnboardingScreen(
                                 }
                             ) {
                                 Text(
-                                    when (vaultSetupMode) {
-                                        0 -> "Create Vault with Windows Key"
-                                        2 -> "Restore Vault"
-                                        else -> "Open / Create Encrypted Vault"
+                                    when {
+                                        detectedExistingVault != null || activeLan != null -> "Unlock Vault"
+                                        vaultSetupMode == 0 -> "Create Vault"
+                                        vaultSetupMode == 2 -> "Restore Vault"
+                                        else -> "Create Encrypted Vault"
                                     }
                                 )
                             }

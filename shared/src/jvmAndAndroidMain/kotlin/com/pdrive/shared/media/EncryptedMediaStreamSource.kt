@@ -9,10 +9,16 @@ import com.pdrive.shared.index.DriveIndexRepository
 import com.pdrive.shared.index.db.Chunks
 import com.pdrive.shared.storage.TelegramGateway
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 data class MediaStreamMetadata(
@@ -38,6 +44,15 @@ class EncryptedMediaStreamSource(
     private val encryptedChunkCacheDir: File
 ) {
     private val headerCache = ConcurrentHashMap<String, ObjectHeader>()
+    private val chunkMutexes = ConcurrentHashMap<String, Mutex>()
+    // Bounded in-memory LRU cache (max 4 x 1 MiB segments, zero disk plaintext!) so ExoPlayer's
+    // 64 KB sequential reads don't re-decrypt the same 1 MiB AES-256-GCM segment 16 times.
+    private val segmentCache = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+            size > MAX_CACHED_SEGMENTS
+    }
+    private val _bufferingStatus = MutableStateFlow<String?>(null)
+    val bufferingStatus: StateFlow<String?> = _bufferingStatus.asStateFlow()
 
     init {
         encryptedChunkCacheDir.mkdirs()
@@ -111,7 +126,7 @@ class EncryptedMediaStreamSource(
                 }
 
                 // Lazily fetch & cache only the chunk(s) overlapping [clampedStart..clampedEnd]
-                ensureChunkDownloaded(cachedCipher, chunk)
+                ensureChunkDownloaded(version.id, cachedCipher, chunk, chunks.size)
                 val header = headerCache[cacheKey] ?: readHeaderFromFile(cachedCipher).also { headerCache[cacheKey] = it }
 
                 val chunkStart = globalCursor
@@ -128,11 +143,15 @@ class EncryptedMediaStreamSource(
                 val lastSeg = (localEnd / header.segmentSize).toInt()
 
                 for (segIdx in firstSeg..lastSeg) {
-                    val segPlain = PdrvObjectCipher.decryptSingleSegment(
-                        cipherFile = cachedCipher,
-                        fileKey = fileKey,
-                        segmentIndex = segIdx
-                    )
+                    val segKey = "${version.id}_${chunk.chunk_index}_$segIdx"
+                    val segPlain = synchronized(segmentCache) { segmentCache[segKey] }
+                        ?: PdrvObjectCipher.decryptSingleSegment(
+                            cipherFile = cachedCipher,
+                            fileKey = fileKey,
+                            segmentIndex = segIdx
+                        ).also { decrypted ->
+                            synchronized(segmentCache) { segmentCache[segKey] = decrypted }
+                        }
                     val segGlobalStart = segIdx.toLong() * header.segmentSize
                     val copyFrom = maxOf(0L, localStart - segGlobalStart).toInt()
                     val copyToExclusive = minOf(segPlain.size.toLong(), localEnd - segGlobalStart + 1L).toInt()
@@ -141,6 +160,7 @@ class EncryptedMediaStreamSource(
                     }
                 }
             }
+            _bufferingStatus.value = null
             output.toByteArray()
         } finally {
             fileKey.close()
@@ -149,15 +169,41 @@ class EncryptedMediaStreamSource(
 
     fun clearEncryptedChunkCache() {
         headerCache.clear()
+        synchronized(segmentCache) {
+            segmentCache.values.forEach { it.fill(0) }
+            segmentCache.clear()
+        }
+        _bufferingStatus.value = null
         encryptedChunkCacheDir.listFiles()?.forEach { it.delete() }
     }
 
-    private suspend fun ensureChunkDownloaded(cachedCipher: File, chunk: Chunks) {
-        if (!cachedCipher.isFile || cachedCipher.length() != chunk.cipher_size) {
-            val tmp = File(encryptedChunkCacheDir, "${cachedCipher.name}.dl")
-            gateway.downloadDocumentByMessageId(chatId, chunk.message_id, tmp.absolutePath)
-            if (cachedCipher.exists()) cachedCipher.delete()
-            check(tmp.renameTo(cachedCipher)) { "Failed to cache encrypted chunk ${chunk.chunk_index}" }
+    private suspend fun ensureChunkDownloaded(
+        versionId: String,
+        cachedCipher: File,
+        chunk: Chunks,
+        totalChunks: Int
+    ) {
+        if (cachedCipher.isFile && cachedCipher.length() == chunk.cipher_size) return
+        val lockKey = "${versionId}_${chunk.chunk_index}"
+        val mutex = chunkMutexes.computeIfAbsent(lockKey) { Mutex() }
+        mutex.withLock {
+            if (cachedCipher.isFile && cachedCipher.length() == chunk.cipher_size) return
+            val tmp = File(encryptedChunkCacheDir, "${cachedCipher.name}.${UUID.randomUUID()}.dl")
+            try {
+                _bufferingStatus.value = "Buffering chunk ${chunk.chunk_index + 1}/$totalChunks…"
+                gateway.downloadDocumentByMessageId(chatId, chunk.message_id, tmp.absolutePath) { prog ->
+                    val total = if (prog.totalBytes > 0L) prog.totalBytes else chunk.cipher_size
+                    val pct = if (total > 0L) ((prog.transferredBytes * 100L) / total).toInt().coerceIn(0, 100) else 0
+                    val doneMb = prog.transferredBytes / (1024.0 * 1024.0)
+                    val totalMb = total / (1024.0 * 1024.0)
+                    _bufferingStatus.value = "Buffering chunk ${chunk.chunk_index + 1}/$totalChunks • %.1f / %.1f MB (%d%%)".format(doneMb, totalMb, pct)
+                }
+                if (cachedCipher.exists()) cachedCipher.delete()
+                check(tmp.renameTo(cachedCipher)) { "Failed to cache encrypted chunk ${chunk.chunk_index}" }
+            } finally {
+                if (tmp.exists()) tmp.delete()
+                _bufferingStatus.value = null
+            }
         }
     }
 
@@ -170,6 +216,7 @@ class EncryptedMediaStreamSource(
 
     companion object {
         const val DEFAULT_CHUNK_PLAIN_BYTES: Long = 64L * 1024L * 1024L
+        private const val MAX_CACHED_SEGMENTS: Int = 4
         private const val STANDARD_FULL_CHUNK_SEGMENTS: Long =
             DEFAULT_CHUNK_PLAIN_BYTES / ObjectHeader.DEFAULT_SEGMENT_SIZE.toLong()
         private const val STANDARD_FULL_CHUNK_CIPHER_BYTES: Long =

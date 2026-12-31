@@ -3,6 +3,7 @@ package com.pdrive.shared.index
 import com.pdrive.shared.index.db.Chunks
 import com.pdrive.shared.index.db.DriveDatabase
 import com.pdrive.shared.index.db.Nodes
+import com.pdrive.shared.index.db.Transfer_chunks
 import com.pdrive.shared.index.db.Transfers
 import com.pdrive.shared.index.db.Versions
 import kotlinx.serialization.encodeToString
@@ -377,6 +378,23 @@ class DriveIndexRepository(
 
     fun clearChunksForVersion(versionId: String) {
         queries.deleteChunksForVersion(versionId)
+    }
+
+    fun saveTransferChunk(transferId: String, chunkIndex: Int, messageId: Long, cipherSize: Long, cipherHash: ByteArray) {
+        queries.insertTransferChunk(
+            transfer_id = transferId,
+            chunk_index = chunkIndex.toLong(),
+            message_id = messageId,
+            cipher_size = cipherSize,
+            cipher_hash = cipherHash
+        )
+    }
+
+    fun getTransferChunks(transferId: String): List<Transfer_chunks> =
+        queries.selectTransferChunks(transferId).executeAsList()
+
+    fun clearTransferChunks(transferId: String) {
+        queries.deleteTransferChunks(transferId)
     }
 
     fun getTransfer(id: String): Transfers? = queries.selectTransferById(id).executeAsOneOrNull()

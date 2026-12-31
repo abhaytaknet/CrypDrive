@@ -30,6 +30,24 @@ actual class EncryptedDatabaseDriverFactory(
                 override fun onConfigure(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                     db.setForeignKeyConstraintsEnabled(true)
                 }
+
+                override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                    super.onOpen(db)
+                    // Ensure existing pre-v1.0.1 databases receive the transfer_chunks table without data loss
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS transfer_chunks (
+                            transfer_id TEXT NOT NULL,
+                            chunk_index INTEGER NOT NULL,
+                            message_id INTEGER NOT NULL,
+                            cipher_size INTEGER NOT NULL,
+                            cipher_hash BLOB NOT NULL,
+                            PRIMARY KEY (transfer_id, chunk_index),
+                            FOREIGN KEY (transfer_id) REFERENCES transfers(id) ON DELETE CASCADE
+                        );
+                        """.trimIndent()
+                    )
+                }
             }
         )
         return driver

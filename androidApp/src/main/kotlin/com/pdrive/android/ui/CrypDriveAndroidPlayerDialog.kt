@@ -103,12 +103,31 @@ fun CrypDriveAndroidPlayerDialog(
     val activity = context as? Activity
     val isAudioOnly = remember(node.id) { isAndroidAudioOnly(node) }
     val streamSource = remember(controller) { controller.createMediaStreamSource() }
+    val bufferingStatus by (streamSource?.bufferingStatus?.collectAsState() ?: remember { mutableStateOf<String?>(null) })
+
+    val resolvedMimeType = remember(node.id, node.mime, node.name) {
+        val ext = node.name.substringAfterLast('.', "").lowercase()
+        when (ext) {
+            "mkv" -> MimeTypes.VIDEO_MATROSKA
+            "mp4", "m4v" -> MimeTypes.VIDEO_MP4
+            "webm" -> MimeTypes.VIDEO_WEBM
+            "mp3" -> MimeTypes.AUDIO_MPEG
+            "m4a", "aac" -> MimeTypes.AUDIO_MP4
+            "flac" -> MimeTypes.AUDIO_FLAC
+            "ogg", "opus" -> MimeTypes.AUDIO_OGG
+            "wav" -> MimeTypes.AUDIO_WAV
+            else -> node.mime?.takeIf { it.isNotBlank() }
+        }
+    }
 
     val player = remember(streamSource, node.id) {
         streamSource?.let { src ->
             ExoPlayer.Builder(context).build().apply {
                 val factory = EncryptedMediaDataSource.Factory(src)
-                val mediaItem = MediaItem.fromUri(Uri.parse("pdrive://media/${node.id}"))
+                val mediaItem = MediaItem.Builder()
+                    .setUri(Uri.parse("pdrive://media/${node.id}"))
+                    .apply { if (resolvedMimeType != null) setMimeType(resolvedMimeType) }
+                    .build()
                 val mediaSource = ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItem)
                 setMediaSource(mediaSource)
                 prepare()
@@ -360,12 +379,26 @@ fun CrypDriveAndroidPlayerDialog(
                     }
                 }
 
-                // Buffering spinner
+                // Buffering spinner + live Telegram chunk download progress
                 if (isBuffering && playbackError == null) {
-                    CircularProgressIndicator(
-                        color = accentBlue,
-                        modifier = Modifier.align(Alignment.Center).size(44.dp)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = accentBlue,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Text(
+                            text = bufferingStatus ?: "Loading encrypted stream…",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                 }
 
                 // Playback error banner
@@ -381,10 +414,14 @@ fun CrypDriveAndroidPlayerDialog(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text("Could not play media", color = Color(0xFFFCA5A5), fontWeight = FontWeight.Bold)
-                            Text(err, color = Color.White, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = err + "\nNote: 10-bit HEVC or AC3/DTS MKVs may need an external player (like VLC) after downloading.",
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodySmall
+                            )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = onDownload) {
-                                    Text("Download Instead", color = Color.White)
+                                    Text("Download to Downloads/CrypDrive", color = Color.White)
                                 }
                                 Button(
                                     onClick = onDismiss,
