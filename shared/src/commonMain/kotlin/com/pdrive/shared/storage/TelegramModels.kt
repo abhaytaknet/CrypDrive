@@ -9,6 +9,22 @@ data class StorageChannel(
 )
 
 /**
+ * Basic identity of the linked Telegram account (returned by TDLib `GetMe`).
+ */
+data class TelegramAccountInfo(
+    val userId: Long,
+    val firstName: String,
+    val lastName: String = "",
+    val username: String? = null
+) {
+    val fullName: String
+        get() = listOf(firstName.trim(), lastName.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+            .ifBlank { "Telegram User" }
+}
+
+/**
  * Confirmed upload result containing the FINAL Telegram message ID
  * (resolved only after TDLib emits UpdateMessageSendSucceeded).
  */
@@ -65,3 +81,13 @@ class TelegramFloodWaitException(
     val retryAfterSeconds: Int,
     message: String = "Telegram rate limit: retry after ${retryAfterSeconds}s"
 ) : Exception(message)
+
+/**
+ * Extracts wait seconds from TDLib error messages such as:
+ * "FLOOD_WAIT_42", "FLOOD_PREMIUM_WAIT_15", or "Too Many Requests: retry after 30".
+ */
+fun parseFloodWaitSeconds(message: String?): Int? {
+    if (message.isNullOrBlank()) return null
+    val match = Regex("""(?:FLOOD_(?:PREMIUM_)?WAIT_|retry after\s+)(\d+)""", RegexOption.IGNORE_CASE).find(message)
+    return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceAtLeast(1)
+}

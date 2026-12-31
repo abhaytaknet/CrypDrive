@@ -19,6 +19,7 @@ import com.pdrive.shared.storage.CaptionType
 import com.pdrive.shared.storage.TelegramFloodWaitException
 import com.pdrive.shared.storage.TelegramGateway
 import com.pdrive.shared.storage.TransferProgress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -251,18 +252,35 @@ class TransferEngine(
                     val cipherHash = sha256File(tempChunkFile)
                     val cipherSize = tempChunkFile.length()
 
+                    var lastProgressPersistMs = 0L
                     val confirmed = gateway.uploadDocument(
                         chatId = chatId,
                         localFilePath = tempChunkFile.absolutePath,
                         captionType = CaptionType.OBJECT
                     ) { chunkProg ->
-                        onProgress(
-                            transfer.id,
-                            TransferProgress(
-                                transferredBytes = (doneBytes + chunkProg.transferredBytes).coerceAtMost(transfer.total_bytes),
-                                totalBytes = transfer.total_bytes
+                        val estimatedPlain = if (cipherSize > 0L) {
+                            (plainLen * chunkProg.transferredBytes) / cipherSize
+                        } else {
+                            0L
+                        }.coerceIn(0L, plainLen)
+                        val totalDone = (doneBytes + estimatedPlain).coerceAtMost(transfer.total_bytes)
+                        val nowMs = nowProvider()
+                        if (nowMs - lastProgressPersistMs >= 300L || chunkProg.transferredBytes >= chunkProg.totalBytes) {
+                            lastProgressPersistMs = nowMs
+                            index.updateTransferState(
+                                id = transfer.id,
+                                nextChunkIndex = chunkIdx.toLong(),
+                                doneBytes = totalDone,
+                                state = "uploading"
                             )
-                        )
+                            onProgress(
+                                transfer.id,
+                                TransferProgress(
+                                    transferredBytes = totalDone,
+                                    totalBytes = transfer.total_bytes
+                                )
+                            )
+                        }
                     }
 
                     // Persist confirmed chunk immediately so crash/restart resumes from chunkIdx + 1
@@ -281,6 +299,17 @@ class TransferEngine(
                         state = "uploading"
                     )
                     onProgress(transfer.id, TransferProgress(doneBytes, transfer.total_bytes))
+                } catch (ce: CancellationException) {
+                    // Pausing cancels the active chunk coroutine cleanly while preserving all confirmed chunks!
+                    index.updateTransferState(
+                        id = transfer.id,
+                        nextChunkIndex = chunkIdx.toLong(),
+                        doneBytes = doneBytes,
+                        state = "paused",
+                        retryAt = null,
+                        error = null
+                    )
+                    throw ce
                 } catch (flood: TelegramFloodWaitException) {
                     val retryAt = nowProvider() + flood.retryAfterSeconds * 1000L
                     index.updateTransferState(
@@ -448,6 +477,9 @@ class TransferEngine(
             val confirmed = gateway.uploadDocument(chatId, tempFile.absolutePath, CaptionType.JOURNAL)
             index.applyJournalEntry(confirmed.finalMessageId, entry)
 
+            // Note: do NOT advance last_synced_message_id here. Another device may have published a
+            // journal entry with a lower messageId that we have not fetched yet; only syncJournalFromChannel()
+            // and rebuildIndex() advance last_synced_message_id sequentially with zero gaps.
             val entriesSinceSnapshot = index.getEntriesSinceSnapshot() + 1
             if (entriesSinceSnapshot >= snapshotInterval) {
                 publishPinnedSnapshot()
@@ -530,6 +562,47 @@ class TransferEngine(
         } finally {
             journalKey.close()
         }
+    }
+
+    fun nextWaitingRetryAtMillis(): Long? = index.getNextWaitingRetryAt()
+
+    fun retryTransfer(transferId: String) {
+        index.requeueTransfer(transferId)
+    }
+
+    fun retryAllFailedTransfers() {
+        index.requeueAllFailedTransfers()
+    }
+
+    fun pauseTransfer(transferId: String) {
+        index.pauseTransfer(transferId)
+    }
+
+    fun resumeTransfer(transferId: String) {
+        index.resumeTransfer(transferId)
+    }
+
+    fun pauseAllTransfers() {
+        index.pauseAllActiveTransfers()
+    }
+
+    fun resumeAllTransfers() {
+        index.resumeAllPausedTransfers()
+    }
+
+    fun resetStuckUploadingTransfers() {
+        index.resetStuckUploadingTransfers()
+    }
+
+    fun cancelTransfer(transferId: String) {
+        val transfer = index.getTransfer(transferId) ?: return
+        if (transfer.state == "done") return
+        transfer.version_id?.let { index.clearChunksForVersion(it) }
+        index.deleteTransfer(transferId)
+    }
+
+    fun clearCompletedTransfers() {
+        index.clearCompletedTransfers()
     }
 
     private fun computeContentHmac(file: File): ByteArray {

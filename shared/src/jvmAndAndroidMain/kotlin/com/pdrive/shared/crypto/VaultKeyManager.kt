@@ -8,10 +8,12 @@ import java.util.UUID
  * Close/zeroize immediately on vault lock or shutdown.
  */
 class VaultMasterKey(
-    private val keyBytes: ByteArray
+    keyBytes: ByteArray
 ) : AutoCloseable {
+    private val keyBytes: ByteArray = keyBytes.copyOf()
+
     init {
-        require(keyBytes.size == CryptoPrimitives.KEY_BYTES) {
+        require(this.keyBytes.size == CryptoPrimitives.KEY_BYTES) {
             "VaultMasterKey must be ${CryptoPrimitives.KEY_BYTES} bytes"
         }
     }
@@ -31,10 +33,12 @@ class VaultMasterKey(
  * Holds a random 256-bit per-file-version encryption key.
  */
 class FileKey(
-    private val keyBytes: ByteArray
+    keyBytes: ByteArray
 ) : AutoCloseable {
+    private val keyBytes: ByteArray = keyBytes.copyOf()
+
     init {
-        require(keyBytes.size == CryptoPrimitives.KEY_BYTES) {
+        require(this.keyBytes.size == CryptoPrimitives.KEY_BYTES) {
             "FileKey must be ${CryptoPrimitives.KEY_BYTES} bytes"
         }
     }
@@ -90,7 +94,11 @@ object VaultKeyManager {
 
         val vaultId = UUID.randomUUID().toString()
         val masterKeyBytes = CryptoPrimitives.randomBytes(CryptoPrimitives.KEY_BYTES)
-        val masterKey = VaultMasterKey(masterKeyBytes)
+        val masterKey = try {
+            VaultMasterKey(masterKeyBytes)
+        } finally {
+            masterKeyBytes.zeroize()
+        }
         val recoveryCode = RecoveryCode.generate()
 
         val salt = CryptoPrimitives.randomBytes(CryptoPrimitives.SALT_BYTES)
@@ -152,7 +160,11 @@ object VaultKeyManager {
                 wrapped = header.passwordWrappedMasterKey,
                 aad = "$PASSWORD_WRAP_AAD_PREFIX${header.vaultId}".toByteArray()
             )
-            VaultMasterKey(vmkBytes)
+            try {
+                VaultMasterKey(vmkBytes)
+            } finally {
+                vmkBytes.zeroize()
+            }
         } catch (e: TamperDetectedException) {
             throw InvalidCredentialsException("Incorrect vault password or tampered vault header", e)
         } finally {
@@ -172,7 +184,11 @@ object VaultKeyManager {
                 wrapped = header.recoveryWrappedMasterKey,
                 aad = "$RECOVERY_WRAP_AAD_PREFIX${header.vaultId}".toByteArray()
             )
-            VaultMasterKey(vmkBytes)
+            try {
+                VaultMasterKey(vmkBytes)
+            } finally {
+                vmkBytes.zeroize()
+            }
         } catch (e: TamperDetectedException) {
             throw InvalidCredentialsException("Incorrect recovery code or tampered vault header", e)
         } finally {

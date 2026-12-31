@@ -26,6 +26,8 @@ interface TelegramGateway {
 
     suspend fun createPrivateStorageChannel(title: String): StorageChannel
     suspend fun findPrivateStorageChannel(title: String): StorageChannel?
+    suspend fun getPrivateStorageChannel(chatId: Long): StorageChannel? = null
+    suspend fun getCurrentUser(): TelegramAccountInfo? = null
 
     /**
      * Uploads a local file as a Telegram document with a random filename and a strict type-only caption.

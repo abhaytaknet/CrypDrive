@@ -73,19 +73,20 @@ object VaultRestoreService {
 
     /**
      * Fetches the newest pinned VaultHeader from the private Telegram channel.
+     * Returns null ONLY when the channel query succeeded and genuinely has no pinned header.
+     * Throws on any network, TDLib, download, or JSON parse error so callers never overwrite an existing vault.
      */
-    suspend fun fetchLatestVaultHeader(
+    suspend fun fetchLatestVaultHeaderOrNull(
         gateway: TelegramGateway,
         chatId: Long,
         tempDir: File
-    ): VaultHeader = withContext(Dispatchers.IO) {
+    ): VaultHeader? = withContext(Dispatchers.IO) {
         tempDir.mkdirs()
         val pinnedHeaders = gateway.getPinnedMessages(chatId)
             .filter { it.captionType == CaptionType.HEADER }
             .sortedBy { it.messageId }
 
-        val latest = pinnedHeaders.lastOrNull()
-            ?: error("No pinned vault header found in private storage channel.")
+        val latest = pinnedHeaders.lastOrNull() ?: return@withContext null
 
         val tempFile = File(tempDir, "hdr_dl_${UUID.randomUUID()}.json")
         try {
@@ -95,6 +96,16 @@ object VaultRestoreService {
             tempFile.delete()
         }
     }
+
+    /**
+     * Fetches the newest pinned VaultHeader from the private Telegram channel.
+     */
+    suspend fun fetchLatestVaultHeader(
+        gateway: TelegramGateway,
+        chatId: Long,
+        tempDir: File
+    ): VaultHeader = fetchLatestVaultHeaderOrNull(gateway, chatId, tempDir)
+        ?: error("No pinned vault header found in private storage channel.")
 
     /**
      * Restores a vault from scratch on an empty device using only the Telegram channel + vault password.

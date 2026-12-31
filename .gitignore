@@ -18,12 +18,23 @@ secrets.properties
 tdlib-db/
 tdlib-files/
 pdrive-data/
+CrypDriveData/
 *.db
 *.db-wal
 *.db-shm
+*.dpapi
+session_config.json
+vault_dpapi.bin
 *.log
 tmp/
 temp/
+
+# Packaged installers (upload to GitHub Releases, never commit to git)
+*.msi
+*.deb
+*.apk
+*.AppImage
+*.exe
 
 # Local tooling artifacts (PowerShell may create a cache folder in the working dir)
 /Microsoft/

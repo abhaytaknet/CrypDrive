@@ -62,6 +62,17 @@ class AndroidCameraBackupWorker(
 
         val backupManager = controller.createCameraBackupManager() ?: return Result.success()
         val summary = backupManager.scanAndEnqueue(candidates)
+        // Clean up staged copies that were skipped (not referenced by any active/queued transfer)
+        val activeSources = controller.listTransfers()
+            .filter { it.state != "done" }
+            .mapNotNull { runCatching { File(it.source).canonicalPath }.getOrNull() }
+            .toSet()
+        stagingDir.listFiles()?.forEach { file ->
+            val path = runCatching { file.canonicalPath }.getOrNull()
+            if (path != null && path !in activeSources) {
+                file.delete()
+            }
+        }
         if (summary.queuedForUpload > 0) {
             TransferWorker.enqueueDrain(applicationContext)
         }
@@ -77,8 +88,16 @@ class AndroidCameraBackupWorker(
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.SIZE
         )
-        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
-        val selectionArgs = arrayOf("%DCIM/Camera%")
+        val selection = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        } else {
+            null
+        }
+        val selectionArgs = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            arrayOf("%DCIM/Camera%")
+        } else {
+            null
+        }
 
         val collections = listOf(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "image/jpeg",
@@ -107,8 +126,8 @@ class AndroidCameraBackupWorker(
                     val sizeBytes = cursor.getLong(sizeCol)
                     val itemUri = ContentUris.withAppendedId(collectionUri, id)
 
-                    val safeName = displayName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
-                    val staged = File(stagingDir, "${id}_$safeName")
+                    val safeName = com.pdrive.shared.security.PathSanitizer.sanitizeFileName(displayName)
+                    val staged = com.pdrive.shared.security.PathSanitizer.safeChildFile(stagingDir, "${id}_$safeName")
                     val copied = runCatching {
                         if (!staged.isFile || staged.length() != sizeBytes) {
                             applicationContext.contentResolver.openInputStream(itemUri)?.use { input ->

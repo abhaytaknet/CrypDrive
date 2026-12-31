@@ -1,54 +1,213 @@
-# Personal Cloud Drive
+<div align="center">
+  <img src="desktopApp/src/jvmMain/resources/crypdrive_icon.png" alt="CrypDrive Logo" width="96" height="96" />
+  <h1>CrypDrive</h1>
+  <p><strong>Free, Open-Source, End-to-End Encrypted Personal Cloud Drive for Windows, Linux &amp; Android</strong></p>
+  <p>Zero custom cloud servers • Backed by your own private Telegram channel • Built with Kotlin Multiplatform &amp; Compose</p>
 
-An end-to-end encrypted, Google Drive-style personal cloud storage application for **Android** and **Windows**, backed by your own private Telegram channel (zero custom server required).
+  <p>
+    <a href="https://github.com/abhaytaknet/CrypDrive/releases/latest">
+      <img src="https://img.shields.io/github/v/release/abhaytaknet/CrypDrive?color=2563EB&label=Download%20Latest&style=for-the-badge" alt="Download Latest Release" />
+    </a>
+    <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-0F172A?style=for-the-badge" alt="Platforms" />
+    <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-16A34A?style=for-the-badge" alt="AES-256-GCM" />
+    <img src="https://img.shields.io/badge/Server-Zero%20Backend-2563EB?style=for-the-badge" alt="Zero Backend" />
+  </p>
+</div>
 
-> **Notice:** Unofficial client using the Telegram API (not affiliated with Telegram).
+> **Disclaimer:** CrypDrive is an **unofficial** client powered by the official Telegram API (`TDLib` / `TDLight`). It is **not affiliated with or endorsed by Telegram**. Every user connects with their own free Telegram API credentials (`api_id` &amp; `api_hash`) — no developer server or shared keys exist.
 
-## Architecture Overview
-- **`:shared`** (Kotlin Multiplatform — `commonMain`, `jvmAndAndroidMain`, `jvmMain`, `androidMain`)
-  - **Crypto (`PDRV` v1)**: Argon2id KDF (`64 MiB / 3 iter / p=4`), HKDF-SHA256 subkeys, AES-256-GCM authenticated 1 MiB segments, 256-bit Crockford Base32 paper recovery code with 16-bit SHA-256 checksum (`docs/FORMAT.md`, `docs/THREAT_MODEL.md`).
-  - **Storage & Sync Engine**: TDLib (`TDLight` on Windows, `tdlib-android` on Android), 64 MiB chunking, persistent SQLCipher encrypted index (`SQLDelight`), append-only journal with deterministic conflict naming, pinned snapshots, flood-wait backoff, crash-safe resume, and empty-device restore.
-  - **Media & Streaming**: Deduplicated Camera Backup (`Camera Uploads`), encrypted thumbnail cache, random-access 1 MiB segment video streaming, and Windows `127.0.0.1` one-time-token HTTP `206` loopback server.
-  - **Security Hardening**: `PathSanitizer`, Windows DPAPI (`CurrentUser`), key zeroization (`docs/SECURITY_REVIEW.md`).
-- **`:desktopApp`** (Compose Multiplatform for Windows)
-  - Drive-style sidebar, breadcrumbs, search/sort/grid-list, Windows File Explorer drag-and-drop, DPAPI remember-device unlock, System Tray (minimize to tray), and MSI installer packaging (`docs/WINDOWS_INSTALLER.md`).
-- **`:androidApp`** (Jetpack Compose / Material 3 for Android)
-  - Dark/Light Material 3 UI (`#2563EB` accent, English & Hindi resources), `BiometricPrompt` + `AndroidKeyStore` (`AUTH_BIOMETRIC_STRONG`), 2-minute background auto-lock, `FLAG_SECURE`, share-sheet upload intake (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), WorkManager background transfers & Camera Backup, and Media3 ExoPlayer custom encrypted `DataSource`.
+---
 
-## Building & Testing (Windows)
-Requires **JDK 21**. The Gradle wrapper (8.13) is required by Android Gradle Plugin 8.11.1.
-```powershell
-$env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-21.0.13.102-hotspot"
-.\gradlew.bat :shared:jvmTest :desktopApp:compileKotlinJvm --no-daemon
+## Why CrypDrive?
+
+Most cloud drives charge monthly storage fees or hold the keys to read your private files. **CrypDrive** gives you a clean, **Google Drive-style** experience across **Windows, Linux, and Android** using your **own private Telegram channel** as encrypted blob storage:
+
+- **100% Free &amp; Unlimited Storage** — files live inside your private Telegram channel, never on CrypDrive's servers.
+- **Zero-Knowledge Encryption** — every file is split into chunks and encrypted **on your device** (`AES-256-GCM`, `PDRV v1`) with randomized `.bin` filenames *before* Telegram ever sees it.
+- **Cross-Platform** — native installers for **Windows (`.msi`)**, **Linux (`.deb`)**, and **Android (`.apk`)**.
+- **Built-in Encrypted Media Player** — single-tap / click any movie or audio file to stream directly without decrypting the whole file to disk (dual-audio tracks, `.srt` / `.ass` / `.vtt` subtitles, speed, loop, fullscreen).
+- **Bidirectional Cross-Device QR Pairing** — connect Windows ↔ Linux ↔ Android seamlessly over encrypted local Wi-Fi (`ECDH P-256` + 6-digit SAS verification code).
+- **Mandatory GitHub Releases Auto-Updater** — keep every installed device on the latest secure build automatically with SHA-256 download verification.
+
+---
+
+## Architecture &amp; Encryption Flow
+
+```mermaid
+flowchart TD
+    A["Local File / Folder<br/>(Windows, Linux, Android)"] --> B["Chunker<br/>(64 MiB chunks, 1 MiB segments)"]
+    B --> C["AES-256-GCM Cipher (PDRV v1)<br/>Random 12B Nonce + 16B Auth Tag + AAD"]
+    C --> D["Randomized .bin Upload<br/>(Plaintext filename never leaked)"]
+    D --> E["Your Private Telegram Channel<br/>(Zero custom cloud server)"]
+
+    A --> F["Local Metadata Index<br/>(SQLCipher AES-256)"]
+    F --> G["Encrypted Append-Only Journal<br/>(Pinned in Telegram Channel)"]
+    G --> E
+
+    H["OS Key Protection"] --> I["Windows: DPAPI (CurrentUser)<br/>Android: Keystore + BiometricPrompt<br/>Linux: POSIX 0600 config + Password"]
+    I --> F
 ```
 
-### Run Windows Desktop App
-```powershell
-.\gradlew.bat :desktopApp:run --no-daemon
+---
+
+## Features
+
+| Feature | Windows (`.msi`) | Linux (`.deb`) | Android (`.apk`) |
+|---|:---:|:---:|:---:|
+| Google Drive-style UI (List &amp; Grid, Search, Sort, Global Type &amp; Date Filters) | ✅ (Light Mode) | ✅ (Light Mode) | ✅ (Light &amp; Dark) |
+| Encrypted File &amp; Folder Uploads (Drag-and-Drop / Picker / Share Sheet) | ✅ (`Ctrl+U`, `Ctrl+V`, Drop) | ✅ (`zenity`, Drop) | ✅ (Picker + Share Sheet) |
+| Pause / Resume / Retry / ETA Transfer Queue | ✅ | ✅ | ✅ (WorkManager) |
+| Built-in **CrypDrive Player** (Dual-Audio, Subtitles, Speed, Loop, Fullscreen) | ✅ (`libVLC` + `vlcj`) | ✅ (`libVLC` + `vlcj`) | ✅ (Media3 / ExoPlayer) |
+| Inline Image &amp; Text Preview (in-memory decryption) | ✅ | ✅ | ✅ |
+| Bulk Actions, Make a Copy, Move (`+ Add` folder), Show File Location | ✅ | ✅ | ✅ |
+| Trash (30-day recovery), Storage Dashboard, Export All Files, Clear Cache | ✅ | ✅ | ✅ |
+| Linked Telegram Account Name (editable display name + reset) | ✅ | ✅ | ✅ |
+| Camera Backup (Wi-Fi deduplicated) | — | — | ✅ |
+| Easy 3-Step Self-API Login (`my.telegram.org` + Auto-Fill) | ✅ | ✅ | ✅ (In-App WebView + Browser) |
+| Bidirectional Cross-Device QR Pairing (`ECDH P-256` + 6-digit SAS) | ✅ Host &amp; Join | ✅ Host &amp; Join | ✅ Host &amp; Scan |
+| Mandatory GitHub Releases Auto-Updater (HTTPS + SHA-256 verify) | ✅ Auto `.msi` | ✅ `pkexec dpkg -i` | ✅ `.apk` Installer |
+
+---
+
+## Download &amp; Installation
+
+Grab the latest installers from [**GitHub Releases**](https://github.com/abhaytaknet/CrypDrive/releases/latest):
+
+### Windows (Windows 10 / 11, 64-bit)
+1. Download **`CrypDrive-1.0.0.msi`** from Releases.
+2. Double-click to install (per-user install — no administrator prompt required).
+3. Launch **CrypDrive** from the Start Menu or Desktop shortcut.
+4. Your encrypted session &amp; index live locally at `%LOCALAPPDATA%\CrypDriveData\`.
+
+### Linux (Ubuntu 24.04+, Kali Linux Rolling, Linux Mint 22+, Debian 13)
+1. Download **`crypdrive_1.0.0_amd64.deb`** from Releases.
+2. Double-click to install via Software Center / GDebi, **or** run in terminal:
+   ```bash
+   sudo apt install ./crypdrive_1.0.0_amd64.deb
+   ```
+   *(If you want the built-in CrypDrive Player on Linux, ensure `libvlc5` and `vlc-plugin-base` are installed — `apt install` handles dependencies automatically.)*
+3. Launch **CrypDrive** from your Applications menu or run `crypdrive`.
+4. Your local data lives at `~/.local/share/crypdrive/` (`session_config.json` with strict `0600` owner-only permissions).
+
+### Android (Android 8.0+ / API 26+)
+1. Download **`CrypDrive-Android.apk`** from Releases.
+2. Tap the downloaded APK and allow **Install unknown apps** if prompted.
+3. Open **CrypDrive** and either scan a pairing QR from your computer/phone or log in with your own Telegram API keys.
+
+---
+
+## How to Connect Your Own Telegram API (Easy 3-Step Method)
+
+CrypDrive **never** ships with the developer's API keys and **never** routes your credentials through any server. Each user gets their own free Telegram API credentials in under 1 minute:
+
+1. Open **[my.telegram.org/apps](https://my.telegram.org/apps)** directly from inside CrypDrive:
+   - **Windows / Linux:** Click **`Open my.telegram.org`** on the setup screen.
+   - **Android:** Tap **`In-App Helper`** or **`Open Browser`**.
+2. Log in with your own Telegram phone number, open **API development tools**, and create an app (any title &amp; short name).
+3. Copy the page (or your `api_id` and 32-character `api_hash`) and switch back to CrypDrive:
+   - CrypDrive **automatically detects &amp; fills** both fields (or tap **`Paste &amp; Auto-Fill`**).
+4. Enter your phone number, Telegram login code (and 2FA password if enabled).
+5. Choose how to protect your encrypted vault:
+   - **Windows Key (No Password):** Random 256-bit key wrapped by Windows DPAPI (opens automatically on launch).
+   - **Android Device Key (No Password):** Random 256-bit key protected by Fingerprint / Android Keystore.
+   - **Custom Vault Password (12+ chars):** Works identically across Windows, Linux, and Android.
+   - **Paper Recovery Code:** Shown **once** — write it down safely offline! It is the only way to recover your files if you forget your password or lose all devices.
+
+---
+
+## Cross-Device Pairing (Windows ↔ Linux ↔ Android)
+
+Already logged in on one device? Link your second device **without re-typing API keys**:
+
+```mermaid
+sequenceDiagram
+    participant Host as Host Device (Unlocked)<br/>Windows / Linux / Android
+    participant New as New Device<br/>Windows / Linux / Android
+
+    Host->>Host: Open "Link Another Device (QR)"<br/>(Optional: Enable Same-Wi-Fi Key Transfer)
+    Host-->>New: Short-lived QR / Setup Code (120s TTL)<br/>(No password or master key inside QR!)
+    New->>New: Scan QR / Paste Setup Code / Load QR Image
+    New->>New: Complete Telegram Login (api_id + api_hash)
+    opt Same-Wi-Fi One-Tap Unlock Enabled
+        New->>Host: TCP Frame + Ephemeral ECDH P-256 PubKey + HMAC Proof
+        Host->>Host: Compute 6-Digit SAS Code
+        New->>New: Compute 6-Digit SAS Code
+        Note over Host,New: Both screens must show the EXACT same 6 digits
+        Host->>New: Manual "Approve" → AES-256-GCM encrypted VaultMasterKey
+        Host->>Host: Wipe ephemeral session secrets
+    end
 ```
 
-### Build Windows MSI Installer
-```powershell
-.\gradlew.bat :desktopApp:packageMsi --no-daemon
+---
+
+## Mandatory Auto-Update System (GitHub Releases)
+
+Every CrypDrive app checks [**GitHub Releases**](https://github.com/abhaytaknet/CrypDrive/releases/latest) automatically on launch (and periodically while running):
+
+```mermaid
+flowchart LR
+    A["App Launches"] --> B["HTTPS Check<br/>api.github.com/.../releases/latest"]
+    B -->|"Up to date"| C["Open CrypDrive"]
+    B -->|"Offline / Unreachable"| C
+    B -->|"Newer Version Found"| D["Mandatory Update Gate<br/>(Cannot Skip or Bypass)"]
+    D --> E["High-Speed Download<br/>+ SHA-256 Verification"]
+    E --> F["Windows: msiexec /passive + Relaunch<br/>Linux: pkexec dpkg -i + Relaunch<br/>Android: System APK Installer"]
+    F --> C
 ```
-The Compose Gradle plugin downloads WiX 3.11 automatically (`downloadWix` task); if your network blocks it, install WiX Toolset 3.x manually and put `candle.exe` / `light.exe` on `PATH`. Output: `desktopApp/build/compose/binaries/main/msi/PersonalCloudDrive-1.0.0.msi`.
 
-### Build Android App
-Set the Android SDK location in `local.properties` (copy `local.properties.example`, git-ignored) or via `ANDROID_HOME`, then run:
+- **Fail-open when offline:** If you have no internet connection, you are never locked out of accessing your local vault index.
+- **Hard gate when an update is confirmed:** Once a newer release is found, CrypDrive blocks entry until the verified update is installed.
+- **Android note:** For security, Android OS requires a single manual tap on **Update** in the system package installer prompt, and updates must be signed with the same keystore to install cleanly over an existing APK.
+
+### Publishing a New Release (Maintainer Guide)
+1. Bump version numbers:
+   - `shared/src/jvmAndAndroidMain/kotlin/com/pdrive/shared/update/GitHubUpdateManager.kt` → `CURRENT_VERSION`
+   - `desktopApp/build.gradle.kts` → `packageVersion` (keep `upgradeUuid` **unchanged**!)
+   - `androidApp/build.gradle.kts` → `versionName` &amp; `versionCode`
+2. Build `.msi`, `.deb`, and `.apk`.
+3. Create a GitHub Release tagged **`vX.Y.Z`** and attach all three installers (`*.msi`, `*.deb`, `*.apk`). Every installed device updates automatically on next launch!
+
+---
+
+## Build from Source
+
+Requires **JDK 21** (and Android SDK for `:androidApp`).
+
+### Run Unit Tests &amp; Build Windows `.msi`
 ```powershell
-.\gradlew.bat :androidApp:assembleDebug
+$env:JAVA_HOME = "C:\Path\To\jdk-21"
+.\gradlew.bat :shared:jvmTest :desktopApp:packageMsi --no-daemon
 ```
-Output: `androidApp/build/outputs/apk/debug/androidApp-debug.apk` (debug-signed; use your own release keystore for distribution).
 
-### Verified build status (28 Dec 2026)
-- `:shared:jvmTest` — **26/26 tests passed** (0 failed, 0 skipped).
-- `:desktopApp:packageMsi` — **BUILD SUCCESSFUL**, `PersonalCloudDrive-1.0.0.msi` (~99 MB).
-- `:androidApp:assembleDebug` — **BUILD SUCCESSFUL**, debug APK (~123 MB, includes native TDLib/SQLCipher libs).
-- Not yet exercised: real Telegram login/upload/download over TDLib (needs your own `api_id`/`api_hash` and phone login), and physical-device/emulator UI runs.
+### Build Android `.apk`
+Copy `local.properties.example` to `local.properties` (git-ignored) and set `sdk.dir`, then:
+```powershell
+.\gradlew.bat :androidApp:assembleDebug --no-daemon
+```
 
-## Documentation
-- `docs/SETUP.md` — Telegram `api_id`/`api_hash` setup and local development guide
-- `docs/FORMAT.md` — `PDRV` v1 binary object & vault header specification
-- `docs/THREAT_MODEL.md` — Threat model and cryptographic invariants
-- `docs/WINDOWS_INSTALLER.md` — Windows `.msi` packaging instructions
-- `docs/SECURITY_REVIEW.md` — Phase 7 security audit and test coverage report
+### Build Linux `.deb` (Ubuntu 24.04 / WSL2)
+```bash
+sudo apt install openjdk-21-jdk dpkg-deb fakeroot binutils libvlc5 vlc-plugin-base
+bash scripts/build_linux_deb.sh
+```
+
+---
+
+## Security &amp; Privacy Overview
+
+- **Encryption:** Argon2id (`64 MiB / 3 iter / p=4`), HKDF-SHA256 subkeys, AES-256-GCM authenticated 1 MiB segments (`PDRV v1`), Crockford Base32 256-bit Paper Recovery Code with checksum.
+- **Local Storage:** SQLCipher-encrypted metadata index (`index.db` / `pdrive_index.db`). Temporary encrypted chunks are cleaned up after upload; uploaded source files are never permanently duplicated.
+- **Android Hardening:** `FLAG_SECURE` prevents screenshots / recent-apps thumbnail leaks, `usesCleartextTraffic=false`, `AndroidKeystore` + `BiometricPrompt` (`AUTH_BIOMETRIC_STRONG`), 2-minute background auto-lock.
+- **Detailed Docs:**
+  - [`docs/FORMAT.md`](docs/FORMAT.md) — `PDRV v1` binary object &amp; vault header spec
+  - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — threat model &amp; invariants
+  - [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md) — security audit notes
+  - [`docs/SETUP.md`](docs/SETUP.md) — developer setup
+  - [`docs/WINDOWS_INSTALLER.md`](docs/WINDOWS_INSTALLER.md) — MSI packaging guide
+  - [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) — open-source attributions (`libVLC` LGPLv2.1+, `vlcj` GPLv3, `TDLight`/`TDLib`, `SQLCipher`, `Bouncy Castle`, `ZXing`, `Media3`, `CameraX`, `Compose Multiplatform`)
+
+---
+
+<div align="center">
+  <p>Developed by <strong>Abhay Taknet</strong> (<a href="https://github.com/abhaytaknet">@abhaytaknet</a>)</p>
+</div>

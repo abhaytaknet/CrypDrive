@@ -102,6 +102,22 @@ WHERE ((:parentId IS NULL AND parent_id IS NULL) OR parent_id = :parentId)
   AND trashed_at IS NULL
 ORDER BY CASE WHEN type = 'folder' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC;
 
+selectChildrenIncludingTrashed:
+SELECT * FROM nodes
+WHERE ((:parentId IS NULL AND parent_id IS NULL) OR parent_id = :parentId);
+
+selectAllFolders:
+SELECT * FROM nodes
+WHERE type = 'folder' AND trashed_at IS NULL
+ORDER BY name COLLATE NOCASE ASC;
+
+selectMediaNodes:
+SELECT * FROM nodes
+WHERE type = 'file'
+  AND trashed_at IS NULL
+  AND (LOWER(COALESCE(mime, '')) LIKE 'image/%' OR LOWER(COALESCE(mime, '')) LIKE 'video/%')
+ORDER BY modified DESC;
+
 selectSiblingByName:
 SELECT * FROM nodes
 WHERE ((:parentId IS NULL AND parent_id IS NULL) OR parent_id = :parentId)
@@ -182,6 +198,12 @@ WHERE v.node_id = ?;
 deleteChunksForVersion:
 DELETE FROM chunks WHERE version_id = ?;
 
+deleteChunksForNode:
+DELETE FROM chunks WHERE version_id IN (SELECT id FROM versions WHERE node_id = ?);
+
+deleteVersionsForNode:
+DELETE FROM versions WHERE node_id = ?;
+
 -- Journal queries
 insertJournalEntry:
 INSERT OR IGNORE INTO journal(op_id, message_id, operation, applied)
@@ -218,6 +240,45 @@ LIMIT 1;
 selectAllTransfers:
 SELECT * FROM transfers ORDER BY created DESC;
 
+selectNextWaitingRetryAt:
+SELECT MIN(retry_at) AS min_retry_at FROM transfers
+WHERE state = 'waiting' AND retry_at IS NOT NULL;
+
+requeueTransfer:
+UPDATE transfers
+SET state = 'queued', retry_at = NULL, error = NULL
+WHERE id = ? AND state IN ('failed', 'waiting');
+
+requeueAllFailedTransfers:
+UPDATE transfers
+SET state = 'queued', retry_at = NULL, error = NULL
+WHERE state = 'failed';
+
+pauseTransfer:
+UPDATE transfers
+SET state = 'paused', retry_at = NULL, error = NULL
+WHERE id = ? AND state IN ('queued', 'uploading', 'waiting');
+
+resumeTransfer:
+UPDATE transfers
+SET state = 'queued', retry_at = NULL, error = NULL
+WHERE id = ? AND state = 'paused';
+
+pauseAllActiveTransfers:
+UPDATE transfers
+SET state = 'paused', retry_at = NULL, error = NULL
+WHERE state IN ('queued', 'uploading', 'waiting');
+
+resumeAllPausedTransfers:
+UPDATE transfers
+SET state = 'queued', retry_at = NULL, error = NULL
+WHERE state = 'paused';
+
+resetStuckUploadingTransfers:
+UPDATE transfers
+SET state = 'queued'
+WHERE state = 'uploading';
+
 updateTransferProgress:
 UPDATE transfers
 SET next_chunk_index = ?, done_bytes = ?, state = ?, retry_at = ?, error = ?
@@ -225,6 +286,9 @@ WHERE id = ?;
 
 deleteTransferById:
 DELETE FROM transfers WHERE id = ?;
+
+deleteCompletedTransfers:
+DELETE FROM transfers WHERE state = 'done';
 
 -- Vault metadata queries
 putVaultMeta:

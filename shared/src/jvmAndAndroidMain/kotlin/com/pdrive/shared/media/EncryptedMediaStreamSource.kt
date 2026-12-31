@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.concurrent.ConcurrentHashMap
 
 data class MediaStreamMetadata(
     val nodeId: String,
@@ -36,6 +37,8 @@ class EncryptedMediaStreamSource(
     private val chatId: Long,
     private val encryptedChunkCacheDir: File
 ) {
+    private val headerCache = ConcurrentHashMap<String, ObjectHeader>()
+
     init {
         encryptedChunkCacheDir.mkdirs()
     }
@@ -80,11 +83,37 @@ class EncryptedMediaStreamSource(
         )
 
         try {
-            val chunkHeaders = loadChunkLayout(version.id, chunks)
             val output = ByteArrayOutputStream(requestedLength)
 
             var globalCursor = 0L
-            for ((chunk, cipherFile, header) in chunkHeaders) {
+            for ((idx, chunk) in chunks.withIndex()) {
+                val cacheKey = "${version.id}_${chunk.chunk_index}_${chunk.cipher_size}"
+                val cachedHeader = headerCache[cacheKey]
+                val cachedCipher = File(encryptedChunkCacheDir, "${version.id}_chunk_${chunk.chunk_index}.pdrv")
+
+                // Fast-skip chunks strictly before clampedStart WITHOUT downloading them first!
+                val knownPlainLen = when {
+                    cachedHeader != null -> cachedHeader.plaintextLength
+                    cachedCipher.isFile && cachedCipher.length() == chunk.cipher_size -> {
+                        val h = readHeaderFromFile(cachedCipher)
+                        headerCache[cacheKey] = h
+                        h.plaintextLength
+                    }
+                    idx < chunks.lastIndex && chunk.cipher_size == STANDARD_FULL_CHUNK_CIPHER_BYTES -> {
+                        DEFAULT_CHUNK_PLAIN_BYTES
+                    }
+                    else -> null
+                }
+
+                if (knownPlainLen != null && globalCursor + knownPlainLen - 1L < clampedStart) {
+                    globalCursor += knownPlainLen
+                    continue
+                }
+
+                // Lazily fetch & cache only the chunk(s) overlapping [clampedStart..clampedEnd]
+                ensureChunkDownloaded(cachedCipher, chunk)
+                val header = headerCache[cacheKey] ?: readHeaderFromFile(cachedCipher).also { headerCache[cacheKey] = it }
+
                 val chunkStart = globalCursor
                 val chunkEnd = globalCursor + header.plaintextLength - 1L
                 globalCursor += header.plaintextLength
@@ -100,7 +129,7 @@ class EncryptedMediaStreamSource(
 
                 for (segIdx in firstSeg..lastSeg) {
                     val segPlain = PdrvObjectCipher.decryptSingleSegment(
-                        cipherFile = cipherFile,
+                        cipherFile = cachedCipher,
                         fileKey = fileKey,
                         segmentIndex = segIdx
                     )
@@ -119,33 +148,33 @@ class EncryptedMediaStreamSource(
     }
 
     fun clearEncryptedChunkCache() {
+        headerCache.clear()
         encryptedChunkCacheDir.listFiles()?.forEach { it.delete() }
     }
 
-    private suspend fun loadChunkLayout(
-        versionId: String,
-        chunks: List<Chunks>
-    ): List<Triple<Chunks, File, ObjectHeader>> {
-        val result = ArrayList<Triple<Chunks, File, ObjectHeader>>(chunks.size)
-        for (chunk in chunks) {
-            val cachedCipher = File(encryptedChunkCacheDir, "${versionId}_chunk_${chunk.chunk_index}.pdrv")
-            if (!cachedCipher.isFile || cachedCipher.length() != chunk.cipher_size) {
-                val tmp = File(encryptedChunkCacheDir, "${cachedCipher.name}.dl")
-                gateway.downloadDocumentByMessageId(chatId, chunk.message_id, tmp.absolutePath)
-                if (cachedCipher.exists()) cachedCipher.delete()
-                check(tmp.renameTo(cachedCipher)) { "Failed to cache encrypted chunk ${chunk.chunk_index}" }
-            }
-            val header = RandomAccessFile(cachedCipher, "r").use { raf ->
-                val raw = ByteArray(ObjectHeader.HEADER_BYTES)
-                raf.readFully(raw)
-                ObjectHeader.decode(raw)
-            }
-            result.add(Triple(chunk, cachedCipher, header))
+    private suspend fun ensureChunkDownloaded(cachedCipher: File, chunk: Chunks) {
+        if (!cachedCipher.isFile || cachedCipher.length() != chunk.cipher_size) {
+            val tmp = File(encryptedChunkCacheDir, "${cachedCipher.name}.dl")
+            gateway.downloadDocumentByMessageId(chatId, chunk.message_id, tmp.absolutePath)
+            if (cachedCipher.exists()) cachedCipher.delete()
+            check(tmp.renameTo(cachedCipher)) { "Failed to cache encrypted chunk ${chunk.chunk_index}" }
         }
-        return result
     }
+
+    private fun readHeaderFromFile(cipherFile: File): ObjectHeader =
+        RandomAccessFile(cipherFile, "r").use { raf ->
+            val raw = ByteArray(ObjectHeader.HEADER_BYTES)
+            raf.readFully(raw)
+            ObjectHeader.decode(raw)
+        }
 
     companion object {
         const val DEFAULT_CHUNK_PLAIN_BYTES: Long = 64L * 1024L * 1024L
+        private const val STANDARD_FULL_CHUNK_SEGMENTS: Long =
+            DEFAULT_CHUNK_PLAIN_BYTES / ObjectHeader.DEFAULT_SEGMENT_SIZE.toLong()
+        private const val STANDARD_FULL_CHUNK_CIPHER_BYTES: Long =
+            ObjectHeader.HEADER_BYTES.toLong() +
+                STANDARD_FULL_CHUNK_SEGMENTS * (ObjectHeader.NONCE_BYTES + ObjectHeader.TAG_BYTES).toLong() +
+                DEFAULT_CHUNK_PLAIN_BYTES
     }
 }

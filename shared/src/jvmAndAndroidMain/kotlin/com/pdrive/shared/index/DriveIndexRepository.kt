@@ -133,7 +133,12 @@ class DriveIndexRepository(
                 }
 
                 is JournalOperation.PermanentDeleteNode -> {
-                    queries.deleteNodeById(op.nodeId)
+                    val subtreeIds = collectSubtreeIds(op.nodeId)
+                    for (id in subtreeIds) {
+                        queries.deleteChunksForNode(id)
+                        queries.deleteVersionsForNode(id)
+                        queries.deleteNodeById(id)
+                    }
                 }
             }
 
@@ -264,8 +269,39 @@ class DriveIndexRepository(
 
     // Read queries
     fun getNode(nodeId: String): Nodes? = queries.selectNodeById(nodeId).executeAsOneOrNull()
+    fun listAllNodes(): List<Nodes> = queries.selectAllNodes().executeAsList()
     fun listChildren(parentId: String?): List<Nodes> = queries.selectChildren(parentId).executeAsList()
-    fun searchByName(query: String): List<Nodes> = queries.searchNodesByName(query).executeAsList()
+    fun listChildrenIncludingTrashed(parentId: String?): List<Nodes> =
+        queries.selectChildrenIncludingTrashed(parentId).executeAsList()
+    fun listAllFolders(): List<Nodes> = queries.selectAllFolders().executeAsList()
+    fun listMediaFiles(): List<Nodes> = queries.selectMediaNodes().executeAsList()
+    fun searchByName(query: String): List<Nodes> =
+        queries.searchNodesByName(escapeLikePattern(query)).executeAsList()
+
+    /**
+     * Collects [rootNodeId] and all descendant node IDs (including trashed items) in bottom-up order,
+     * with a cycle guard so corrupted parent links cannot cause infinite loops.
+     */
+    fun collectSubtreeIds(rootNodeId: String): List<String> {
+        val visited = LinkedHashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(rootNodeId)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (!visited.add(current)) continue
+            for (child in listChildrenIncludingTrashed(current)) {
+                if (child.id !in visited) {
+                    queue.add(child.id)
+                }
+            }
+        }
+        return visited.toList().reversed()
+    }
+
+    private fun escapeLikePattern(raw: String): String =
+        raw.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
     fun listStarred(): List<Nodes> = queries.selectStarredNodes().executeAsList()
     fun listRecent(limit: Long = 30L): List<Nodes> = queries.selectRecentNodes(limit).executeAsList()
     fun listTrashed(): List<Nodes> = queries.selectTrashedNodes().executeAsList().map {
@@ -345,7 +381,17 @@ class DriveIndexRepository(
 
     fun getTransfer(id: String): Transfers? = queries.selectTransferById(id).executeAsOneOrNull()
     fun getNextRunnableTransfer(nowMillis: Long): Transfers? = queries.selectNextRunnableTransfer(nowMillis).executeAsOneOrNull()
+    fun getNextWaitingRetryAt(): Long? = queries.selectNextWaitingRetryAt().executeAsOneOrNull()?.min_retry_at
     fun listTransfers(): List<Transfers> = queries.selectAllTransfers().executeAsList()
+    fun requeueTransfer(id: String) = queries.requeueTransfer(id)
+    fun requeueAllFailedTransfers() = queries.requeueAllFailedTransfers()
+    fun pauseTransfer(id: String) = queries.pauseTransfer(id)
+    fun resumeTransfer(id: String) = queries.resumeTransfer(id)
+    fun pauseAllActiveTransfers() = queries.pauseAllActiveTransfers()
+    fun resumeAllPausedTransfers() = queries.resumeAllPausedTransfers()
+    fun resetStuckUploadingTransfers() = queries.resetStuckUploadingTransfers()
+    fun deleteTransfer(id: String) = queries.deleteTransferById(id)
+    fun clearCompletedTransfers() = queries.deleteCompletedTransfers()
 
     fun updateTransferState(
         id: String,

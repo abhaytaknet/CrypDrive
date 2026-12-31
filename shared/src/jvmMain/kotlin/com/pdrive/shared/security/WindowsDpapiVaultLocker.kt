@@ -16,15 +16,16 @@ import java.util.Base64
  * - Zeroizes temporary byte buffers immediately after use.
  */
 class WindowsDpapiVaultLocker(
-    private val storageFile: File
+    private val storageFile: File,
+    private val entropyLabel: String = DEFAULT_ENTROPY_LABEL
 ) {
     companion object {
-        private const val ENTROPY_LABEL = "PersonalCloudDrive.DPAPI.VaultMasterKey.v1"
+        const val DEFAULT_ENTROPY_LABEL = "PersonalCloudDrive.DPAPI.VaultMasterKey.v1"
 
         fun defaultStorageFile(): File {
             val localAppData = System.getenv("LOCALAPPDATA")
                 ?: File(System.getProperty("user.home"), ".pdrive").absolutePath
-            val dir = File(localAppData, "PersonalCloudDrive").also { it.mkdirs() }
+            val dir = File(localAppData, "CrypDriveData").also { it.mkdirs() }
             return File(dir, "vault_dpapi.bin")
         }
 
@@ -43,50 +44,52 @@ class WindowsDpapiVaultLocker(
     }
 
     /**
-     * Protects [masterKey] with Windows DPAPI (CurrentUser) and writes only ciphertext to [storageFile].
+     * Protects arbitrary sensitive bytes with Windows DPAPI (CurrentUser) and writes only ciphertext atomically.
      */
-    fun protectMasterKey(masterKey: VaultMasterKey) {
+    fun protectBytes(rawBytes: ByteArray) {
         check(isWindows()) { "Windows DPAPI is only available on Windows" }
         storageFile.parentFile?.mkdirs()
 
-        val rawBytes = masterKey.copyBytes()
-        try {
-            val inputB64 = Base64.getEncoder().encodeToString(rawBytes)
-            val script = """
-                ${'$'}ErrorActionPreference = 'Stop'
-                Add-Type -AssemblyName System.Security
-                ${'$'}inB64 = [Console]::In.ReadToEnd().Trim()
-                ${'$'}raw = [Convert]::FromBase64String(${'$'}inB64)
-                ${'$'}entropy = [Text.Encoding]::UTF8.GetBytes('$ENTROPY_LABEL')
-                ${'$'}protected = [System.Security.Cryptography.ProtectedData]::Protect(
-                    ${'$'}raw, ${'$'}entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
-                )
-                [Array]::Clear(${'$'}raw, 0, ${'$'}raw.Length)
-                [Console]::Out.Write([Convert]::ToBase64String(${'$'}protected))
-            """.trimIndent()
+        val inputB64 = Base64.getEncoder().encodeToString(rawBytes)
+        val safeEntropy = entropyLabel.replace("'", "''")
+        val script = """
+            ${'$'}ErrorActionPreference = 'Stop'
+            Add-Type -AssemblyName System.Security
+            ${'$'}inB64 = [Console]::In.ReadToEnd().Trim()
+            ${'$'}raw = [Convert]::FromBase64String(${'$'}inB64)
+            ${'$'}entropy = [Text.Encoding]::UTF8.GetBytes('$safeEntropy')
+            ${'$'}protected = [System.Security.Cryptography.ProtectedData]::Protect(
+                ${'$'}raw, ${'$'}entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+            )
+            [Array]::Clear(${'$'}raw, 0, ${'$'}raw.Length)
+            [Console]::Out.Write([Convert]::ToBase64String(${'$'}protected))
+        """.trimIndent()
 
-            val protectedB64 = runPowerShell(script, inputB64).trim()
-            val protectedBytes = Base64.getDecoder().decode(protectedB64)
+        val protectedB64 = runPowerShell(script, inputB64).trim()
+        val protectedBytes = Base64.getDecoder().decode(protectedB64)
+        val tmpFile = File(storageFile.parentFile, "${storageFile.name}.tmp")
+        tmpFile.writeBytes(protectedBytes)
+        if (!tmpFile.renameTo(storageFile)) {
             storageFile.writeBytes(protectedBytes)
-        } finally {
-            rawBytes.zeroize()
+            tmpFile.delete()
         }
     }
 
     /**
-     * Unprotects the DPAPI blob from [storageFile] and returns a fresh [VaultMasterKey].
+     * Unprotects DPAPI ciphertext from [storageFile]. Caller must zeroize the returned array.
      */
-    fun unprotectMasterKey(): VaultMasterKey {
+    fun unprotectBytes(): ByteArray {
         check(isWindows()) { "Windows DPAPI is only available on Windows" }
-        require(hasStoredKey()) { "No remembered DPAPI key found" }
+        require(hasStoredKey()) { "No stored DPAPI blob found" }
 
         val protectedB64 = Base64.getEncoder().encodeToString(storageFile.readBytes())
+        val safeEntropy = entropyLabel.replace("'", "''")
         val script = """
             ${'$'}ErrorActionPreference = 'Stop'
             Add-Type -AssemblyName System.Security
             ${'$'}inB64 = [Console]::In.ReadToEnd().Trim()
             ${'$'}protected = [Convert]::FromBase64String(${'$'}inB64)
-            ${'$'}entropy = [Text.Encoding]::UTF8.GetBytes('$ENTROPY_LABEL')
+            ${'$'}entropy = [Text.Encoding]::UTF8.GetBytes('$safeEntropy')
             ${'$'}raw = [System.Security.Cryptography.ProtectedData]::Unprotect(
                 ${'$'}protected, ${'$'}entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
             )
@@ -96,7 +99,26 @@ class WindowsDpapiVaultLocker(
         """.trimIndent()
 
         val rawB64 = runPowerShell(script, protectedB64).trim()
-        val rawBytes = Base64.getDecoder().decode(rawB64)
+        return Base64.getDecoder().decode(rawB64)
+    }
+
+    /**
+     * Protects [masterKey] with Windows DPAPI (CurrentUser) and writes only ciphertext to [storageFile].
+     */
+    fun protectMasterKey(masterKey: VaultMasterKey) {
+        val rawBytes = masterKey.copyBytes()
+        try {
+            protectBytes(rawBytes)
+        } finally {
+            rawBytes.zeroize()
+        }
+    }
+
+    /**
+     * Unprotects the DPAPI blob from [storageFile] and returns a fresh [VaultMasterKey].
+     */
+    fun unprotectMasterKey(): VaultMasterKey {
+        val rawBytes = unprotectBytes()
         return try {
             VaultMasterKey(rawBytes)
         } finally {

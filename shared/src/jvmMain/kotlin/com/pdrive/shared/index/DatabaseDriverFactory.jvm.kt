@@ -29,6 +29,8 @@ actual class EncryptedDatabaseDriverFactory {
 
         // Verify the database is readable with this key and create schema if new
         DriveDatabase.Schema.create(driver)
+        // SQLite disables foreign key enforcement by default per connection; enable so ON DELETE CASCADE works.
+        driver.execute(null, "PRAGMA foreign_keys = ON;", 0)
         return driver
     }
 

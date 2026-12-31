@@ -4,12 +4,40 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import org.jetbrains.skia.Image as SkiaImage
 
 /**
- * Programmatic vector tray icon in Personal Cloud Drive's #2563EB accent
- * so the Windows System Tray icon always renders cleanly without external bitmap assets.
+ * Loads the official CrypDrive logo assets from JVM resources (used for Window icon,
+ * System Tray icon, Sidebar, Onboarding, and Lock Screen), with a vector fallback.
+ */
+object DesktopBrandAssets {
+    val windowIconBitmap: ImageBitmap? by lazy { loadBitmap("/crypdrive_icon.png") }
+    val trayIconBitmap: ImageBitmap? by lazy { loadBitmap("/crypdrive_tray.png") }
+
+    val windowIconPainter: Painter by lazy {
+        windowIconBitmap?.let { BitmapPainter(it) } ?: DesktopTrayIcon
+    }
+
+    val trayIconPainter: Painter by lazy {
+        trayIconBitmap?.let { BitmapPainter(it) } ?: DesktopTrayIcon
+    }
+
+    private fun loadBitmap(resourcePath: String): ImageBitmap? {
+        return runCatching {
+            val stream = DesktopBrandAssets::class.java.getResourceAsStream(resourcePath) ?: return null
+            val bytes = stream.use { it.readBytes() }
+            SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap()
+        }.getOrNull()
+    }
+}
+
+/**
+ * Fallback programmatic vector icon in CrypDrive's #2563EB accent.
  */
 object DesktopTrayIcon : Painter() {
     override val intrinsicSize: Size = Size(64f, 64f)
@@ -21,7 +49,6 @@ object DesktopTrayIcon : Painter() {
             size = Size(size.width - 8f, size.height - 8f),
             cornerRadius = CornerRadius(14f, 14f)
         )
-        // Stylized cloud / vault bar emblem
         drawRoundRect(
             color = Color.White,
             topLeft = Offset(size.width * 0.22f, size.height * 0.48f),

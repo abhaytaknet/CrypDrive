@@ -131,13 +131,23 @@ class LocalLoopbackMediaServer(
                 return
             }
 
-            val bytes = runBlocking { streamSource.readRange(nodeId, start, end) }
-            exchange.sendResponseHeaders(if (isPartial) 206 else 200, bytes.size.toLong())
+            // Stream in bounded 4 MB slices so multi-GB movies (e.g. 3.5 GB MKV) never OOM!
+            val sliceBytes = 4L * 1024L * 1024L
+            exchange.sendResponseHeaders(if (isPartial) 206 else 200, contentLength)
             exchange.responseBody.use { out ->
-                out.write(bytes)
+                var cursor = start
+                while (cursor <= end) {
+                    val chunkEnd = minOf(end, cursor + sliceBytes - 1L)
+                    val bytes = runBlocking { streamSource.readRange(nodeId, cursor, chunkEnd) }
+                    if (bytes.isEmpty()) break
+                    out.write(bytes)
+                    cursor += bytes.size
+                }
                 out.flush()
             }
-        } catch (e: Exception) {
+        } catch (_: java.io.IOException) {
+            // Normal when media player closes connection during seeking or pause
+        } catch (_: Exception) {
             runCatching { sendStatus(exchange, 500, "Stream error") }
         } finally {
             exchange.close()

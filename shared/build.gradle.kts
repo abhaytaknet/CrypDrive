@@ -57,9 +57,19 @@ kotlin {
                 implementation(libs.sqlite.jdbc.crypt)
                 implementation(project.dependencies.platform(libs.tdlight.bom))
                 implementation(libs.tdlight.java)
+                val osName = System.getProperty("os.name").orEmpty().lowercase()
+                val osArch = System.getProperty("os.arch").orEmpty().lowercase()
+                val tdlightNativeClassifier = when {
+                    osName.contains("win") -> "windows_amd64"
+                    osName.contains("linux") && (osArch.contains("aarch64") || osArch.contains("arm64")) -> "linux_arm64_gnu_ssl3"
+                    osName.contains("linux") -> "linux_amd64_gnu_ssl3"
+                    osName.contains("mac") && (osArch.contains("aarch64") || osArch.contains("arm64")) -> "macos_arm64"
+                    osName.contains("mac") -> "macos_amd64"
+                    else -> "windows_amd64"
+                }
                 implementation("it.tdlight:tdlight-natives") {
                     artifact {
-                        classifier = "windows_amd64"
+                        classifier = tdlightNativeClassifier
                     }
                 }
             }

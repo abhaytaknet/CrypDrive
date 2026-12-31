@@ -1,0 +1,19 @@
+CrypDrive — Third-Party Open-Source Notices
+=============================================
+
+1. libVLC (VideoLAN)
+   - License: GNU Lesser General Public License v2.1 or later (LGPLv2.1+)
+   - Usage: Dynamically loaded native playback engine on Windows (never statically linked or copied as GPL source).
+   - Source & info: https://www.videolan.org/vlc/libvlc.html
+
+2. vlcj (caprica software)
+   - License: GNU General Public License v3.0 (GPLv3)
+   - Usage: JVM bindings for libVLC embedded in CrypDrive Desktop Player.
+   - Source & info: https://github.com/caprica/vlcj
+
+3. TDLib / TDLight Java
+   - License: Boost Software License 1.0 (BSL-1.0) / LGPL-3.0 (TDLight Java wrapper)
+   - Source & info: https://github.com/tdlight-team/tdlight-java
+
+4. Bouncy Castle, ZXing, SQLDelight, SQLCipher, Jetpack / Compose Multiplatform
+   - Respective Apache 2.0 / BSD / MIT licenses apply.

@@ -9,12 +9,14 @@ import it.tdlight.Log
 import it.tdlight.ResultHandler
 import it.tdlight.TelegramClient
 import it.tdlight.jni.TdApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -43,6 +45,8 @@ class TdLightTelegramGateway : TelegramGateway {
     private val tdlibParametersSubmitted = AtomicBoolean(false)
 
     private val pendingUploads = ConcurrentHashMap<Long, PendingUpload>()
+    private val pendingUploadFiles = ConcurrentHashMap<Int, PendingUpload>()
+    private val earlyUploadResults = ConcurrentHashMap<Long, Result<ConfirmedUpload>>()
     private val pendingDownloads = ConcurrentHashMap<Int, PendingDownload>()
 
     private data class PendingUpload(
@@ -136,22 +140,43 @@ class TdLightTelegramGateway : TelegramGateway {
 
     override suspend fun logout() {
         _authState.value = AuthState.LoggingOut
-        sendFunction<TdApi.Ok>(TdApi.LogOut())
+        withTimeoutOrNull(3_000L) {
+            runCatching { sendFunction<TdApi.Ok>(TdApi.LogOut()) }
+        }
     }
 
     override suspend fun close() {
         withContext(Dispatchers.IO) {
+            val activeClient = client
+            val activeFactory = clientFactory
+            client = null
+            clientFactory = null
+            pendingUploads.clear()
+            pendingUploadFiles.clear()
+            earlyUploadResults.clear()
+            pendingDownloads.clear()
+            activeDbKey?.fill(0)
+            activeDbKey = null
+            _authState.value = AuthState.Closed
+
             try {
-                client?.let {
-                    runCatching { sendFunction<TdApi.Ok>(TdApi.Close()) }
+                if (activeClient != null) {
+                    withTimeoutOrNull(1_200L) {
+                        runCatching {
+                            val d = CompletableDeferred<Unit>()
+                            activeClient.send(TdApi.Close()) { d.complete(Unit) }
+                            d.await()
+                        }
+                    }
                 }
-                clientFactory?.close()
-            } finally {
-                client = null
-                clientFactory = null
-                activeDbKey?.fill(0)
-                activeDbKey = null
-                _authState.value = AuthState.Closed
+                if (activeFactory != null) {
+                    val closer = Thread({
+                        runCatching { activeFactory.close() }
+                    }, "tdlib-factory-close").apply { isDaemon = true; start() }
+                    closer.join(1_000L)
+                }
+            } catch (_: Exception) {
+                // Ensure shutdown never stalls app exit
             }
         }
     }
@@ -162,7 +187,7 @@ class TdLightTelegramGateway : TelegramGateway {
                 title,
                 false,
                 true, // isChannel = true (private broadcast channel)
-                "Encrypted Personal Cloud Drive storage vault",
+                "Encrypted CrypDrive storage vault",
                 null,
                 0,
                 false
@@ -171,12 +196,43 @@ class TdLightTelegramGateway : TelegramGateway {
         return StorageChannel(chatId = chat.id, title = chat.title)
     }
 
-    override suspend fun findPrivateStorageChannel(title: String): StorageChannel? {
-        val chats = sendFunction<TdApi.Chats>(TdApi.GetChats(TdApi.ChatListMain(), 100))
-        for (chatId in chats.chatIds) {
+    override suspend fun getPrivateStorageChannel(chatId: Long): StorageChannel? {
+        return runCatching {
             val chat = sendFunction<TdApi.Chat>(TdApi.GetChat(chatId))
-            if (chat.title == title && chat.type is TdApi.ChatTypeSupergroup) {
-                return StorageChannel(chatId = chat.id, title = chat.title)
+            if (chat.type is TdApi.ChatTypeSupergroup) {
+                StorageChannel(chatId = chat.id, title = chat.title)
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    override suspend fun getCurrentUser(): TelegramAccountInfo? {
+        return runCatching {
+            val user = sendFunction<TdApi.User>(TdApi.GetMe())
+            val username = user.usernames?.activeUsernames?.firstOrNull()?.takeIf { it.isNotBlank() }
+            TelegramAccountInfo(
+                userId = user.id,
+                firstName = user.firstName.orEmpty(),
+                lastName = user.lastName.orEmpty(),
+                username = username
+            )
+        }.getOrNull()
+    }
+
+    override suspend fun findPrivateStorageChannel(title: String): StorageChannel? {
+        for (chatList in listOf(TdApi.ChatListMain(), TdApi.ChatListArchive())) {
+            // Ensure TDLib loads chat batches from the local DB / server before scanning
+            while (true) {
+                val loaded = runCatching { sendFunction<TdApi.Ok>(TdApi.LoadChats(chatList, 100)) }
+                if (loaded.isFailure) break
+            }
+            val chats = sendFunction<TdApi.Chats>(TdApi.GetChats(chatList, 1000))
+            for (chatId in chats.chatIds) {
+                val chat = sendFunction<TdApi.Chat>(TdApi.GetChat(chatId))
+                if (chat.title == title && chat.type is TdApi.ChatTypeSupergroup) {
+                    return StorageChannel(chatId = chat.id, title = chat.title)
+                }
             }
         }
         return null
@@ -197,7 +253,10 @@ class TdLightTelegramGateway : TelegramGateway {
         val randomizedUploadFile = File(tempDir, "${UUID.randomUUID()}.bin")
         Files.copy(sourceFile.toPath(), randomizedUploadFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
 
+        var registeredMessageId: Long? = null
+        var registeredFileId: Int? = null
         try {
+            val activeClient = client ?: error("TDLib client is not started.")
             val inputDocument = TdApi.InputMessageDocument(
                 TdApi.InputDocument(
                     TdApi.InputFileLocal(randomizedUploadFile.absolutePath),
@@ -212,22 +271,73 @@ class TdLightTelegramGateway : TelegramGateway {
                 inputMessageContent = inputDocument
             }
 
-            val pendingMsg = sendFunction<TdApi.Message>(sendReq)
             val deferred = CompletableDeferred<ConfirmedUpload>()
-            pendingUploads[pendingMsg.id] = PendingUpload(deferred, onProgress)
+            val pendingUpload = PendingUpload(deferred, onProgress)
 
-            // If TDLib already marked it sent synchronously (unlikely, but handled safely)
-            if (pendingMsg.sendingState == null) {
-                pendingUploads.remove(pendingMsg.id)
-                return@withContext ConfirmedUpload(
-                    chatId = chatId,
-                    finalMessageId = pendingMsg.id,
-                    sizeBytes = sourceFile.length()
-                )
+            // Register inside the SendMessage callback itself (plus check earlyUploadResults)
+            // so an UpdateMessageSendSucceeded arriving immediately after send cannot be lost.
+            activeClient.send(sendReq) { result ->
+                when (result) {
+                    is TdApi.Message -> {
+                        if (result.sendingState == null) {
+                            earlyUploadResults.remove(result.id)
+                            deferred.complete(
+                                ConfirmedUpload(
+                                    chatId = chatId,
+                                    finalMessageId = result.id,
+                                    sizeBytes = sourceFile.length()
+                                )
+                            )
+                        } else {
+                            registeredMessageId = result.id
+                            val uploadFileId = (result.content as? TdApi.MessageDocument)?.document?.document?.id
+                            if (uploadFileId != null) {
+                                registeredFileId = uploadFileId
+                                pendingUploadFiles[uploadFileId] = pendingUpload
+                            }
+                            pendingUploads[result.id] = pendingUpload
+                            val early = earlyUploadResults.remove(result.id)
+                            if (early != null && pendingUploads.remove(result.id) != null) {
+                                early.fold(
+                                    onSuccess = { deferred.complete(it) },
+                                    onFailure = { deferred.completeExceptionally(it) }
+                                )
+                            }
+                        }
+                    }
+                    is TdApi.Error -> {
+                        val retryAfter = parseFloodWaitSeconds(result.message)
+                        if (retryAfter != null) {
+                            deferred.completeExceptionally(
+                                TelegramFloodWaitException(retryAfter, "TDLib rate limit: retry after ${retryAfter}s")
+                            )
+                        } else {
+                            deferred.completeExceptionally(
+                                IllegalStateException("TDLib error ${result.code}: ${result.message}")
+                            )
+                        }
+                    }
+                    else -> deferred.completeExceptionally(
+                        IllegalStateException("Unexpected TDLib response: ${result::class.simpleName}")
+                    )
+                }
             }
 
-            deferred.await()
+            try {
+                deferred.await()
+            } catch (ce: CancellationException) {
+                // Deleting the pending unsent message aborts TDLib's outgoing upload cleanly
+                registeredMessageId?.let { mid ->
+                    runCatching { activeClient.send(TdApi.DeleteMessages(chatId, longArrayOf(mid), true)) {} }
+                }
+                throw ce
+            }
         } finally {
+            registeredMessageId?.let {
+                pendingUploads.remove(it)
+                earlyUploadResults.remove(it)
+            }
+            registeredFileId?.let { pendingUploadFiles.remove(it) }
             randomizedUploadFile.delete()
         }
     }
@@ -347,32 +457,51 @@ class TdLightTelegramGateway : TelegramGateway {
         when (obj) {
             is TdApi.UpdateAuthorizationState -> handleAuthorizationState(obj.authorizationState)
             is TdApi.UpdateMessageSendSucceeded -> {
+                val size = (obj.message.content as? TdApi.MessageDocument)?.document?.document?.size ?: 0L
+                val confirmed = ConfirmedUpload(
+                    chatId = obj.message.chatId,
+                    finalMessageId = obj.message.id,
+                    sizeBytes = size
+                )
                 val pending = pendingUploads.remove(obj.oldMessageId)
                 if (pending != null) {
-                    val size = (obj.message.content as? TdApi.MessageDocument)?.document?.document?.size ?: 0L
-                    pending.deferred.complete(
-                        ConfirmedUpload(
-                            chatId = obj.message.chatId,
-                            finalMessageId = obj.message.id,
-                            sizeBytes = size
-                        )
-                    )
+                    pending.deferred.complete(confirmed)
+                } else {
+                    earlyUploadResults[obj.oldMessageId] = Result.success(confirmed)
                 }
             }
             is TdApi.UpdateMessageSendFailed -> {
-                val pending = pendingUploads.remove(obj.oldMessageId)
-                pending?.deferred?.completeExceptionally(
+                val retryAfter = parseFloodWaitSeconds(obj.error.message)
+                val ex: Exception = if (retryAfter != null) {
+                    TelegramFloodWaitException(retryAfter, "TDLib rate limit: retry after ${retryAfter}s")
+                } else {
                     IllegalStateException("Upload failed (TDLib error ${obj.error.code}): ${obj.error.message}")
-                )
+                }
+                val pending = pendingUploads.remove(obj.oldMessageId)
+                if (pending != null) {
+                    pending.deferred.completeExceptionally(ex)
+                } else {
+                    earlyUploadResults[obj.oldMessageId] = Result.failure(ex)
+                }
             }
             is TdApi.UpdateFile -> {
                 val file = obj.file
+                val pendingUl = pendingUploadFiles[file.id]
+                if (pendingUl != null) {
+                    val total = maxOf(file.expectedSize, file.size)
+                    pendingUl.onProgress(
+                        TransferProgress(
+                            transferredBytes = file.remote.uploadedSize.coerceAtLeast(0L),
+                            totalBytes = total
+                        )
+                    )
+                }
                 val pendingDl = pendingDownloads[file.id]
                 if (pendingDl != null) {
                     pendingDl.onProgress(
                         TransferProgress(
                             transferredBytes = file.local.downloadedSize,
-                            totalBytes = file.expectedSize
+                            totalBytes = maxOf(file.expectedSize, file.size)
                         )
                     )
                     if (file.local.isDownloadingCompleted && file.local.path.isNotBlank()) {
@@ -408,9 +537,15 @@ class TdLightTelegramGateway : TelegramGateway {
                     apiId = creds.apiId
                     apiHash = creds.apiHash
                     systemLanguageCode = "en"
-                    deviceModel = "Windows Desktop"
-                    systemVersion = System.getProperty("os.name", "Windows")
-                    applicationVersion = "0.1.0"
+                    val osLower = System.getProperty("os.name", "Desktop").lowercase()
+                    deviceModel = when {
+                        osLower.contains("win") -> "Windows Desktop"
+                        osLower.contains("linux") -> "Linux Desktop"
+                        osLower.contains("mac") -> "macOS Desktop"
+                        else -> "Desktop"
+                    }
+                    systemVersion = System.getProperty("os.name", "Desktop")
+                    applicationVersion = "1.0.0"
                 }
 
                 client?.send(params) { res ->
@@ -466,11 +601,5 @@ class TdLightTelegramGateway : TelegramGateway {
             }
         }
         return deferred.await()
-    }
-
-    private fun parseFloodWaitSeconds(message: String?): Int? {
-        if (message == null) return null
-        val match = Regex("""(?:FLOOD_WAIT_|retry after )(\d+)""").find(message)
-        return match?.groupValues?.getOrNull(1)?.toIntOrNull()
     }
 }

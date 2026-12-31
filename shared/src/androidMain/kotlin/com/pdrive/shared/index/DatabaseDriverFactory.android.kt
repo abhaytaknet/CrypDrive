@@ -21,11 +21,17 @@ actual class EncryptedDatabaseDriverFactory(
         val keyBytes = "x'$encryptionKeyHex'".toByteArray(Charsets.UTF_8)
         val factory = SupportOpenHelperFactory(keyBytes)
 
-        return AndroidSqliteDriver(
+        val driver = AndroidSqliteDriver(
             schema = DriveDatabase.Schema,
             context = context,
             name = dbPath,
-            factory = factory
+            factory = factory,
+            callback = object : AndroidSqliteDriver.Callback(DriveDatabase.Schema) {
+                override fun onConfigure(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                    db.setForeignKeyConstraintsEnabled(true)
+                }
+            }
         )
+        return driver
     }
 }

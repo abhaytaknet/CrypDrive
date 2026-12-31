@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -20,6 +21,7 @@ import androidx.work.WorkerParameters
 import com.pdrive.android.R
 import com.pdrive.shared.session.DriveSessionController
 import com.pdrive.shared.transfer.TransferOutcome
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -71,6 +73,10 @@ class TransferWorker(
                 request
             )
         }
+
+        fun cancelActiveDrain(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
+        }
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
@@ -82,7 +88,11 @@ class TransferWorker(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
-        return ForegroundInfo(NOTIFICATION_ID, notification)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIFICATION_ID, notification)
+        }
     }
 
     override suspend fun doWork(): Result {
@@ -91,15 +101,41 @@ class TransferWorker(
             return Result.success()
         }
 
-        while (!isStopped) {
-            val outcome = controller.processNextUpload() ?: break
-            when (outcome) {
-                is TransferOutcome.Completed -> continue
-                is TransferOutcome.WaitingFlood -> return Result.retry()
-                is TransferOutcome.Failed -> return Result.retry()
+        try {
+            while (!isStopped) {
+                val outcome = controller.processNextUpload() ?: break
+                when (outcome) {
+                    is TransferOutcome.Completed -> {
+                        cleanupStagedSourceFile(controller, outcome.transferId)
+                        continue
+                    }
+                    is TransferOutcome.WaitingFlood -> return Result.retry()
+                    is TransferOutcome.Failed -> return Result.retry()
+                }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         }
         return Result.success()
+    }
+
+    /**
+     * Deletes temporary staged copies inside upload_staging / camera_backup_staging after
+     * verified upload completion so app storage does not fill up. Never touches files outside app staging dirs.
+     */
+    private fun cleanupStagedSourceFile(controller: com.pdrive.shared.session.DriveSessionController, transferId: String) {
+        val transfer = controller.getTransfer(transferId) ?: return
+        val source = java.io.File(transfer.source)
+        val allowedRoots = listOf(
+            java.io.File(applicationContext.filesDir, "upload_staging").canonicalFile,
+            java.io.File(applicationContext.filesDir, "camera_backup_staging").canonicalFile
+        )
+        runCatching {
+            val canonical = source.canonicalFile
+            if (allowedRoots.any { root -> canonical.path.startsWith(root.path + java.io.File.separator) }) {
+                if (canonical.exists()) canonical.delete()
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {
