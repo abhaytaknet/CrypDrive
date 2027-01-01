@@ -54,6 +54,7 @@ class InMemoryChannelGateway : TelegramGateway {
     val messages = mutableListOf<StoredMessage>()
     val pinnedMessageIds = mutableListOf<Long>()
     var uploadCounter = 0
+    var failDelete = false
 
     // Optional fault injection hooks
     var failOnObjectUploadNumber: Int? = null
@@ -129,6 +130,7 @@ class InMemoryChannelGateway : TelegramGateway {
             .map { ChannelMessage(it.chatId, it.messageId, it.captionType, it.timestampSeconds, it.bytes.size.toLong()) }
 
     override suspend fun deleteMessages(chatId: Long, messageIds: List<Long>) {
+        check(!failDelete) { "Simulated cleanup failure" }
         messages.removeAll { it.chatId == chatId && messageIds.contains(it.messageId) }
         pinnedMessageIds.removeAll(messageIds.toSet())
     }
@@ -369,6 +371,9 @@ class TransferEngineTest {
         val namesB = repoB.listChildren(null).map { it.name }.sorted()
         assertEquals(listOf("Docs", "Photos", "notes (2).txt", "notes.txt"), namesA)
         assertEquals(namesA, namesB, "Both devices must converge on identical directory listing")
+
+        assertEquals(repoA.listChildren(null).associate { it.id to it.name },
+            repoB.listChildren(null).associate { it.id to it.name }, "Suffixes must resolve to the same files")
 
         // Verify at least 1 encrypted snapshot was pinned in Telegram channel
         val pinnedSnapshots = gateway.getPinnedMessages(-100999L).filter { it.captionType == CaptionType.SNAPSHOT }

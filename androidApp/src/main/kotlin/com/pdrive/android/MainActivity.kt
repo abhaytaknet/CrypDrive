@@ -1,21 +1,17 @@
 package com.pdrive.android
 
+import com.pdrive.shared.storage.DriveCache
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.DocumentsContract
-import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -167,6 +163,10 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         if (grants.values.any { it }) {
+            if (Build.VERSION.SDK_INT >= 34 && grants[Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED] == true &&
+                (grants[Manifest.permission.READ_MEDIA_IMAGES] != true || grants[Manifest.permission.READ_MEDIA_VIDEO] != true)) {
+                Toast.makeText(this, "Only accessible camera photos and videos will be backed up.", Toast.LENGTH_LONG).show()
+            }
             enableCameraBackupInternal(true)
         } else {
             Toast.makeText(this, "Media permission required for Camera Backup.", Toast.LENGTH_SHORT).show()
@@ -187,7 +187,7 @@ class MainActivity : FragmentActivity() {
         sessionConfig.value = loadedConfig
         activeHeader.value = loadedConfig.vaultHeader()
         activeChatId.value = loadedConfig.channelChatId
-        localCacheBytes.longValue = computeAndroidLocalCacheBytes(filesDir)
+        localCacheBytes.longValue = DriveCache.size(filesDir)
 
         // Auto-reconnect TDLib on relaunch when encrypted session config exists
         loadedConfig.credentials()?.let { creds ->
@@ -211,8 +211,27 @@ class MainActivity : FragmentActivity() {
         }
 
         autoLockObserver = AutoLockObserver(
+            timeoutMillis = DriveSessionController.DEFAULT_AUTO_LOCK_MILLIS,
             onBackgrounded = { activeController.value?.onAppBackgrounded() },
-            onForegrounded = { activeController.value?.onAppForegrounded() }
+            onForegrounded = {
+                val locked = activeController.value?.onAppForegrounded() == true
+                if (locked) {
+                    playingMediaNode.value = null
+                    showLinkDeviceDialog.value = false
+                }
+            },
+            onTimeout = {
+                val ctrl = activeController.value
+                if (ctrl != null && !ctrl.state.value.isLocked) {
+                    ctrl.pauseAllTransfers()
+                    TransferWorker.cancelActiveDrain(applicationContext)
+                    runCatching { androidx.work.WorkManager.getInstance(applicationContext).cancelUniqueWork("pdrive_camera_backup") }
+                    TransferRuntimeRegistry.detach(ctrl)
+                    playingMediaNode.value = null
+                    showLinkDeviceDialog.value = false
+                    ctrl.lockVault()
+                }
+            }
         ).also { it.attach() }
 
         handleShareIntent(intent)
@@ -233,8 +252,7 @@ class MainActivity : FragmentActivity() {
                     GitHubUpdateManager.checkForUpdates(UpdatePlatform.ANDROID)
                 }
                 if (res is UpdateCheckResult.UpdateRequired) {
-                    playingMediaNode.value = null
-                    requiredUpdate.value = res.update
+                    enterMandatoryUpdateMode(res.update)
                 }
             }
 
@@ -246,10 +264,7 @@ class MainActivity : FragmentActivity() {
                         lifecycleScope.launch(Dispatchers.IO) {
                             val res = GitHubUpdateManager.checkForUpdates(UpdatePlatform.ANDROID)
                             if (res is UpdateCheckResult.UpdateRequired) {
-                                withContext(Dispatchers.Main) {
-                                    playingMediaNode.value = null
-                                    requiredUpdate.value = res.update
-                                }
+                                withContext(Dispatchers.Main) { enterMandatoryUpdateMode(res.update) }
                             }
                         }
                     }
@@ -258,7 +273,9 @@ class MainActivity : FragmentActivity() {
                 onDispose { rootLifecycleOwner.lifecycle.removeObserver(obs) }
             }
 
-            LaunchedEffect(controller, uiState?.isLocked, authState) {
+            val currentMandatoryUpdate = requiredUpdate.value
+            LaunchedEffect(controller, uiState?.isLocked, authState, currentMandatoryUpdate) {
+                if (currentMandatoryUpdate != null) return@LaunchedEffect
                 if (authState == AuthState.Ready) {
                     withContext(Dispatchers.IO) {
                         gateway.getCurrentUser()?.let { me ->
@@ -499,8 +516,7 @@ class MainActivity : FragmentActivity() {
                             lifecycleScope.launch(Dispatchers.IO) {
                                 when (val res = GitHubUpdateManager.checkForUpdates(UpdatePlatform.ANDROID)) {
                                     is UpdateCheckResult.UpdateRequired -> withContext(Dispatchers.Main) {
-                                        playingMediaNode.value = null
-                                        requiredUpdate.value = res.update
+                                        enterMandatoryUpdateMode(res.update)
                                     }
                                     UpdateCheckResult.UpToDate -> withContext(Dispatchers.Main) {
                                         Toast.makeText(this@MainActivity, "Up to date (v${GitHubUpdateConfig.CURRENT_VERSION}).", Toast.LENGTH_SHORT).show()
@@ -514,8 +530,8 @@ class MainActivity : FragmentActivity() {
                         onLinkOtherDevice = { showLinkDeviceDialog.value = true },
                         onClearLocalCache = {
                             lifecycleScope.launch(Dispatchers.IO) {
-                                val cleared = clearAndroidLocalCacheDirs(filesDir)
-                                val remaining = computeAndroidLocalCacheBytes(filesDir)
+                                val cleared = DriveCache.clear(filesDir)
+                                val remaining = DriveCache.size(filesDir)
                                 withContext(Dispatchers.Main) {
                                     localCacheBytes.longValue = remaining
                                     Toast.makeText(
@@ -585,7 +601,17 @@ class MainActivity : FragmentActivity() {
                             lifecycleScope.launch(Dispatchers.IO) { runCatching { controller.renameNode(node.id, newName) } }
                         },
                         onMoveNodes = { nodes, newParentId ->
-                            lifecycleScope.launch(Dispatchers.IO) { runCatching { controller.bulkMove(nodes.map { it.id }, newParentId) } }
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val res = controller.bulkMove(nodes.map { it.id }, newParentId)
+                                withContext(Dispatchers.Main) {
+                                    val msg = if (res.failedNames.isEmpty()) {
+                                        "Moved ${res.movedCount} item(s)."
+                                    } else {
+                                        "Moved ${res.movedCount} of ${nodes.size} item(s). Failed: ${res.failedNames.take(2).joinToString(", ")}"
+                                    }
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
                         },
                         onSetNodesStarred = { nodes, starred ->
                             lifecycleScope.launch(Dispatchers.IO) { runCatching { controller.bulkSetStarred(nodes.map { it.id }, starred) } }
@@ -661,7 +687,11 @@ class MainActivity : FragmentActivity() {
                             lifecycleScope.launch(Dispatchers.IO) {
                                 val wasUploading = controller.getTransfer(id)?.state == "uploading"
                                 if (wasUploading) TransferWorker.cancelActiveDrain(applicationContext)
+                                val source = controller.getTransfer(id)?.source
                                 controller.cancelTransfer(id)
+                                if (source != null && controller.getTransfer(id) == null) {
+                                    TransferWorker.removeStagedFile(applicationContext, source)
+                                }
                                 if (wasUploading && controller.listTransfers().any { it.state == "queued" || it.state == "waiting" }) {
                                     TransferWorker.enqueueDrain(applicationContext)
                                 }
@@ -673,16 +703,23 @@ class MainActivity : FragmentActivity() {
                         onChangeVaultPassword = { newPw ->
                             lifecycleScope.launch(Dispatchers.IO) {
                                 val res = runCatching { controller.changeVaultPassword(newPw) }.also { newPw.zeroize() }
-                                withContext(Dispatchers.Main) {
-                                    res.onSuccess { rotated ->
-                                        val updated = sessionConfig.value.copy(
-                                            vaultHeaderJson = configStore.encodeVaultHeader(rotated)
-                                        )
-                                        configStore.save(updated)
+                                res.onSuccess { rotated ->
+                                    val updated = sessionConfig.value.copy(
+                                        vaultHeaderJson = configStore.encodeVaultHeader(rotated)
+                                    )
+                                    val savedLocally = configStore.save(updated)
+                                    withContext(Dispatchers.Main) {
                                         sessionConfig.value = updated
                                         activeHeader.value = rotated
-                                        Toast.makeText(this@MainActivity, "Vault password updated.", Toast.LENGTH_SHORT).show()
-                                    }.onFailure { err ->
+                                        val msg = if (savedLocally) {
+                                            "Vault password updated."
+                                        } else {
+                                            "Password updated online, but local save failed. Unlock with your new password next time."
+                                        }
+                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                }.onFailure { err ->
+                                    withContext(Dispatchers.Main) {
                                         Toast.makeText(this@MainActivity, "Failed: ${err.message}", Toast.LENGTH_SHORT).show()
                                     }
                                 }
@@ -747,7 +784,7 @@ class MainActivity : FragmentActivity() {
                             onDownload = { downloadNodeToPublicDownloads(controller, mediaNode) },
                             onDismiss = {
                                 playingMediaNode.value = null
-                                localCacheBytes.longValue = computeAndroidLocalCacheBytes(filesDir)
+                                localCacheBytes.longValue = DriveCache.size(filesDir)
                             }
                         )
                     }
@@ -860,6 +897,21 @@ class MainActivity : FragmentActivity() {
         return controller
     }
 
+    private fun enterMandatoryUpdateMode(update: AvailableUpdate) {
+        // Cleanly stop all background transfers, workers, player, and pairing so nothing
+        // competes with or stalls behind the mandatory update screen. Paused uploads keep progress!
+        activeController.value?.let { ctrl ->
+            runCatching { ctrl.pauseAllTransfers() }
+            TransferRuntimeRegistry.detach(ctrl)
+        }
+        runCatching { TransferWorker.cancelActiveDrain(applicationContext) }
+        runCatching { androidx.work.WorkManager.getInstance(applicationContext).cancelUniqueWork("pdrive_camera_backup") }
+        playingMediaNode.value = null
+        showLinkDeviceDialog.value = false
+        showQrScanner.value = false
+        requiredUpdate.value = update
+    }
+
     private fun performSignOut() {
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { TransferWorker.cancelActiveDrain(applicationContext) }
@@ -870,21 +922,39 @@ class MainActivity : FragmentActivity() {
             }
             runCatching { activeDriver?.close() }
             activeDriver = null
-            withTimeoutOrNull(3_000L) { runCatching { gateway.logout() } }
-            withTimeoutOrNull(1_500L) { runCatching { gateway.close() } }
+            val remoteLogoutOk = withTimeoutOrNull(3_000L) {
+                runCatching { gateway.logout() }.isSuccess
+            } == true
+            val closeOk = withTimeoutOrNull(1_500L) {
+                runCatching { gateway.close() }.isSuccess
+            } == true
             vaultLocker.clearWrappedKey()
             configStore.clear()
-            runCatching {
-                listOf(
-                    "tdlib-db", "tdlib-files", "thumb_cache", "upload_staging", "camera_backup_staging"
-                ).forEach { name ->
-                    val f = File(filesDir, name)
-                    if (f.exists()) f.deleteRecursively()
+            val leftoverItems = mutableListOf<String>()
+            listOf(
+                "tdlib-db", "tdlib-files", "thumb_cache", "upload_staging", "camera_backup_staging", "tmp"
+            ).forEach { name ->
+                val f = File(filesDir, name)
+                if (f.exists()) {
+                    val deleted = runCatching { f.deleteRecursively() }.getOrDefault(false)
+                    if (!deleted && f.exists()) leftoverItems.add(name)
                 }
-                listOf(
-                    "pdrive_index.db", "pdrive_index.db-wal", "pdrive_index.db-shm", "pdrive_index.db-journal"
-                ).forEach { dbName ->
-                    deleteDatabase(dbName)
+            }
+            listOf(
+                "pdrive_index.db", "pdrive_index.db-wal", "pdrive_index.db-shm", "pdrive_index.db-journal"
+            ).forEach { dbName ->
+                val dbFile = getDatabasePath(dbName)
+                if (dbFile.exists() && !deleteDatabase(dbName) && dbFile.exists()) {
+                    leftoverItems.add(dbName)
+                }
+            }
+            val signOutMsg = when {
+                remoteLogoutOk && closeOk && leftoverItems.isEmpty() ->
+                    "Signed out cleanly. Your encrypted files remain safe in Telegram."
+                else -> buildString {
+                    append("Signed out locally.")
+                    if (!remoteLogoutOk) append(" Remote Telegram logout was not confirmed.")
+                    if (leftoverItems.isNotEmpty()) append(" Could not remove: ${leftoverItems.take(3).joinToString(", ")}.")
                 }
             }
             withContext(Dispatchers.Main) {
@@ -901,7 +971,7 @@ class MainActivity : FragmentActivity() {
                 navIndex.intValue = 0
                 sessionConfig.value = AndroidSessionConfig()
                 lockError.value = null
-                Toast.makeText(this@MainActivity, "Signed out cleanly. Files remain encrypted in Telegram.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, signOutMsg, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -915,7 +985,10 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun requestCameraBackupPermissionsAndEnable() {
-        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val perms = if (Build.VERSION.SDK_INT >= 34) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
         } else {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -949,7 +1022,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         autoLockObserver?.detach()
-        activeController.value?.let { TransferRuntimeRegistry.detach(it) }
+        activeController.value?.let {
+            TransferRuntimeRegistry.detach(it)
+            it.lockVault()
+        }
         pendingRecoveryCode.value?.close()
         runCatching { activeDriver?.close() }
         super.onDestroy()
@@ -1173,29 +1249,23 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun computeAndroidLocalCacheBytes(baseDir: File): Long {
-        var total = 0L
-        for (name in listOf("tdlib-files", "thumb_cache", "tmp", "export_tmp")) {
-            val dir = File(baseDir, name)
-            if (dir.isDirectory) {
-                dir.walkTopDown().filter { it.isFile }.forEach { total += it.length() }
-            }
+    private var pendingLegacyDownload: Pair<DriveSessionController, Nodes>? = null
+    private val legacyDownloadPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val request = pendingLegacyDownload
+        pendingLegacyDownload = null
+        if (granted && request != null && activeController.value === request.first && !request.first.state.value.isLocked) {
+            downloadNodeToPublicDownloads(request.first, request.second)
+        } else if (!granted) {
+            Toast.makeText(this, "Storage permission is required to save to Downloads.", Toast.LENGTH_LONG).show()
         }
-        return total
-    }
-
-    private fun clearAndroidLocalCacheDirs(baseDir: File): Long {
-        val before = computeAndroidLocalCacheBytes(baseDir)
-        for (name in listOf("tdlib-files", "thumb_cache", "tmp", "export_tmp")) {
-            val dir = File(baseDir, name)
-            if (dir.isDirectory) {
-                dir.listFiles()?.forEach { child -> runCatching { child.deleteRecursively() } }
-            }
-        }
-        return (before - computeAndroidLocalCacheBytes(baseDir)).coerceAtLeast(0L)
     }
 
     private fun downloadNodeToPublicDownloads(controller: DriveSessionController, node: Nodes) {
+        if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            pendingLegacyDownload = controller to node
+            legacyDownloadPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
         requestNotificationPermissionIfNeeded()
         lifecycleScope.launch(Dispatchers.IO) {
             withContext(Dispatchers.Main) {
@@ -1222,45 +1292,10 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun saveToPublicDownloads(sourceFile: File, displayName: String, mime: String): Pair<String, Uri?> {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/CrypDrive")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: error("Could not create file in Downloads/CrypDrive")
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    sourceFile.inputStream().use { inp -> inp.copyTo(out) }
-                } ?: error("Could not open Downloads/CrypDrive output stream")
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                val actualName = resolveDisplayName(uri) ?: displayName
-                return "Downloads/CrypDrive/$actualName" to uri
-            } catch (t: Throwable) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw t
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "CrypDrive")
-                .also { it.mkdirs() }
-            val dest = com.pdrive.shared.security.PathSanitizer.safeChildFile(dir, displayName)
-            sourceFile.copyTo(dest, overwrite = true)
-            MediaScannerConnection.scanFile(this, arrayOf(dest.absolutePath), arrayOf(mime), null)
-            return "Downloads/CrypDrive/${dest.name}" to null
-        }
-    }
-
     private fun postDownloadCompleteNotification(fileName: String, displayPath: String, contentUri: Uri?, mime: String) {
         val channelId = "crypdrive_downloads"
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.getNotificationChannel(channelId) == null) {
+        if (manager.getNotificationChannel(channelId) == null) {
             manager.createNotificationChannel(
                 NotificationChannel(channelId, "Downloads", NotificationManager.IMPORTANCE_DEFAULT)
             )
@@ -1285,16 +1320,6 @@ class MainActivity : FragmentActivity() {
             builder.setContentIntent(pending)
         }
         runCatching { manager.notify(fileName.hashCode() and 0x7FFFFFFF, builder.build()) }
-    }
-
-    private fun resolveDisplayName(uri: Uri): String? {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) return cursor.getString(idx)
-            }
-        }
-        return uri.lastPathSegment
     }
 
     @Composable

@@ -1,5 +1,6 @@
 package com.pdrive.desktop
 
+import com.pdrive.shared.storage.DriveCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
@@ -138,7 +139,7 @@ fun main() = application {
     var isExiting by remember { mutableStateOf(false) }
     var activeDrainJob by remember { mutableStateOf<Job?>(null) }
     var activePlayerSession by remember { mutableStateOf<CrypDrivePlayerSession?>(null) }
-    var localCacheBytes by remember { mutableStateOf(computeLocalCacheBytes(baseDir)) }
+    var localCacheBytes by remember { mutableStateOf(DriveCache.size(baseDir)) }
     var requiredUpdate by remember { mutableStateOf<AvailableUpdate?>(null) }
 
     // Folder navigation history stack (Back / Forward)
@@ -281,6 +282,17 @@ fun main() = application {
         }
     }
 
+    fun enterMandatoryUpdateMode(update: AvailableUpdate) {
+        // Pause active uploads cleanly (progress saved in DB), stop drains, player, loopback server,
+        // and LAN pairing listener so nothing runs or freezes behind the mandatory update screen.
+        activeController?.let { runCatching { it.pauseAllTransfers() } }
+        cancelActiveDrain()
+        stopMediaServer()
+        showLinkMobileDialog = false
+        isWindowVisible = true
+        requiredUpdate = update
+    }
+
     fun performSignOut() {
         showLinkMobileDialog = false
         scope.launch(Dispatchers.IO) {
@@ -288,19 +300,31 @@ fun main() = application {
             stopMediaServer()
             activeController?.lockVault()
             closeActiveDb()
-            withTimeoutOrNull(3_000L) {
-                runCatching { gateway.logout() }
-            }
-            withTimeoutOrNull(1_500L) {
-                runCatching { gateway.close() }
-            }
+            val remoteLogoutOk = withTimeoutOrNull(3_000L) {
+                runCatching { gateway.logout() }.isSuccess
+            } == true
+            val closeOk = withTimeoutOrNull(1_500L) {
+                runCatching { gateway.close() }.isSuccess
+            } == true
             dpapiLocker.clearStoredKey()
-            configStore.clear()
-            // Clear local account DBs so switching to a different Telegram account starts cleanly
-            runCatching {
-                listOf("tdlib-db", "tdlib-files", "thumb_cache", "index.db", "index.db-wal", "index.db-shm").forEach { name ->
-                    val f = File(baseDir, name)
-                    if (f.exists()) f.deleteRecursively()
+            val configCleared = configStore.clear()
+            // Clear local account DBs & staging folders so switching accounts leaves no plaintext copies
+            val leftoverItems = mutableListOf<String>()
+            if (!configCleared) leftoverItems.add("session/keyring")
+            listOf("tdlib-db", "tdlib-files", "thumb_cache", "tmp", "index.db", "index.db-wal", "index.db-shm").forEach { name ->
+                val f = File(baseDir, name)
+                if (f.exists()) {
+                    val deleted = runCatching { f.deleteRecursively() }.getOrDefault(false)
+                    if (!deleted && f.exists()) leftoverItems.add(name)
+                }
+            }
+            val signOutMsg = when {
+                remoteLogoutOk && closeOk && leftoverItems.isEmpty() ->
+                    "Signed out cleanly. Your encrypted files remain safe in Telegram."
+                else -> buildString {
+                    append("Signed out locally.")
+                    if (!remoteLogoutOk) append(" Remote Telegram logout was not confirmed.")
+                    if (leftoverItems.isNotEmpty()) append(" Could not remove: ${leftoverItems.take(3).joinToString(", ")}.")
                 }
             }
             pendingRecoveryCode?.close()
@@ -314,7 +338,7 @@ fun main() = application {
                 configLoadError = null
                 hasDpapiKey = false
                 lockError = null
-                statusBanner = "Signed out cleanly. Your encrypted files remain safe in Telegram."
+                statusBanner = signOutMsg
                 isAutoUnlocking = false
                 navHistory = listOf(null)
                 navIndex = 0
@@ -330,10 +354,7 @@ fun main() = application {
             launch(Dispatchers.IO) {
                 val res = GitHubUpdateManager.checkForUpdates(GitHubUpdateManager.detectDesktopPlatform())
                 if (res is UpdateCheckResult.UpdateRequired) {
-                    withContext(Dispatchers.Main) {
-                        stopMediaServer()
-                        requiredUpdate = res.update
-                    }
+                    withContext(Dispatchers.Main) { enterMandatoryUpdateMode(res.update) }
                 }
             }
             val cfg = sessionConfig
@@ -364,7 +385,12 @@ fun main() = application {
             val creds = cfg.credentials()
             if (creds != null) {
                 launch(Dispatchers.IO) {
-                    val (updatedCfg, dbKey) = configStore.getOrCreateTdlibDbKey(cfg)
+                    val (updatedCfg, dbKey) = try {
+                        configStore.getOrCreateTdlibDbKey(cfg)
+                    } catch (e: Exception) {
+                        setBanner(e.message ?: "Session save failed")
+                        return@launch
+                    }
                     try {
                         val paths = StoragePaths(
                             tdlibDatabaseDir = File(baseDir, "tdlib-db").absolutePath,
@@ -386,7 +412,8 @@ fun main() = application {
 
     // 2. Auto-sync once TDLib finishes connecting while unlocked + resume any queued uploads + fetch Telegram account name
     val activeUiState = activeController?.state?.collectAsState()?.value
-    LaunchedEffect(activeController, activeUiState?.isLocked, authState) {
+    LaunchedEffect(activeController, activeUiState?.isLocked, authState, requiredUpdate) {
+        if (requiredUpdate != null) return@LaunchedEffect
         if (authState == AuthState.Ready) {
             withContext(Dispatchers.IO) {
                 gateway.getCurrentUser()?.let { me ->
@@ -415,7 +442,8 @@ fun main() = application {
     }
 
     // 3. Periodic background sync (every 60s when unlocked & connected)
-    LaunchedEffect(activeController, activeUiState?.isLocked, authState, sessionConfig.autoSyncIntervalSeconds) {
+    LaunchedEffect(activeController, activeUiState?.isLocked, authState, sessionConfig.autoSyncIntervalSeconds, requiredUpdate) {
+        if (requiredUpdate != null) return@LaunchedEffect
         val ctrl = activeController ?: return@LaunchedEffect
         val intervalSec = sessionConfig.autoSyncIntervalSeconds
         if (intervalSec <= 0 || activeUiState?.isLocked != false || authState != AuthState.Ready) return@LaunchedEffect
@@ -431,7 +459,8 @@ fun main() = application {
     }
 
     // 4. Automatic flood-wait retry scheduler
-    LaunchedEffect(activeController, activeUiState?.isLocked, activeUiState?.transfers, authState) {
+    LaunchedEffect(activeController, activeUiState?.isLocked, activeUiState?.transfers, authState, requiredUpdate) {
+        if (requiredUpdate != null) return@LaunchedEffect
         val ctrl = activeController ?: return@LaunchedEffect
         if (activeUiState?.isLocked != false || authState != AuthState.Ready) return@LaunchedEffect
         val nextRetryAt = ctrl.nextWaitingRetryAtMillis() ?: return@LaunchedEffect
@@ -458,9 +487,7 @@ fun main() = application {
                 GitHubUpdateManager.checkForUpdates(GitHubUpdateManager.detectDesktopPlatform())
             }
             if (res is UpdateCheckResult.UpdateRequired) {
-                stopMediaServer()
-                requiredUpdate = res.update
-                isWindowVisible = true
+                enterMandatoryUpdateMode(res.update)
             }
         }
     }
@@ -579,7 +606,7 @@ fun main() = application {
                             ) {
                                 Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Text("Saved Session Error", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                                    Text("Could not decrypt your saved Windows session config: $configLoadError", style = MaterialTheme.typography.bodySmall)
+                                    Text("Could not decrypt your saved session config: $configLoadError", style = MaterialTheme.typography.bodySmall)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Button(onClick = {
                                             when (val retry = configStore.loadWithStatus()) {
@@ -833,8 +860,7 @@ fun main() = application {
                                 setBanner("Checking GitHub Releases for updates...")
                                 when (val res = GitHubUpdateManager.checkForUpdates(GitHubUpdateManager.detectDesktopPlatform())) {
                                     is UpdateCheckResult.UpdateRequired -> withContext(Dispatchers.Main) {
-                                        stopMediaServer()
-                                        requiredUpdate = res.update
+                                        enterMandatoryUpdateMode(res.update)
                                     }
                                     UpdateCheckResult.UpToDate -> setBanner("You are on the latest version (v${GitHubUpdateConfig.CURRENT_VERSION}).")
                                     is UpdateCheckResult.Unavailable -> setBanner("Update check unavailable: ${res.reason}")
@@ -952,7 +978,7 @@ fun main() = application {
                                     setBanner("Downloading & decrypting ${node.name}...")
                                     runCatching { controller.downloadFile(node.id, destination) }
                                         .onSuccess {
-                                            withContext(Dispatchers.Main) { localCacheBytes = computeLocalCacheBytes(baseDir) }
+                                            withContext(Dispatchers.Main) { localCacheBytes = DriveCache.size(baseDir) }
                                             setBanner("Saved verified file to ${it.absolutePath}")
                                         }
                                         .onFailure { setBanner("Download failed: ${it.message}") }
@@ -966,7 +992,7 @@ fun main() = application {
                                     setBanner("Downloading folder '${folder.name}'...")
                                     runCatching { controller.downloadFolder(folder.id, destRoot) }
                                         .onSuccess { (folders, files) ->
-                                            withContext(Dispatchers.Main) { localCacheBytes = computeLocalCacheBytes(baseDir) }
+                                            withContext(Dispatchers.Main) { localCacheBytes = DriveCache.size(baseDir) }
                                             setBanner("Downloaded $files file(s) in $folders folder(s).")
                                         }
                                         .onFailure { setBanner("Folder download failed: ${it.message}") }
@@ -991,7 +1017,7 @@ fun main() = application {
                                             }
                                         }.onFailure { err -> setBanner("Download error on ${node.name}: ${err.message}") }
                                     }
-                                    withContext(Dispatchers.Main) { localCacheBytes = computeLocalCacheBytes(baseDir) }
+                                    withContext(Dispatchers.Main) { localCacheBytes = DriveCache.size(baseDir) }
                                     setBanner("Downloaded $files file(s)" + if (folders > 0) " across $folders folder(s)." else ".")
                                 }
                             }
@@ -1003,7 +1029,7 @@ fun main() = application {
                                     setBanner("Exporting all files from CrypDrive...")
                                     runCatching { controller.exportAllFiles(destRoot) }
                                         .onSuccess { (folders, files) ->
-                                            withContext(Dispatchers.Main) { localCacheBytes = computeLocalCacheBytes(baseDir) }
+                                            withContext(Dispatchers.Main) { localCacheBytes = DriveCache.size(baseDir) }
                                             setBanner("Exported $files file(s) across $folders folder(s) to ${destRoot.absolutePath}")
                                         }
                                         .onFailure { setBanner("Export failed: ${it.message}") }
@@ -1067,12 +1093,13 @@ fun main() = application {
                         },
                         onMoveNodes = { nodes, newParentId ->
                             scope.launch(Dispatchers.IO) {
-                                runCatching { controller.bulkMove(nodes.map { it.id }, newParentId) }
-                                    .onSuccess {
-                                        val destLabel = if (newParentId == null) "My Drive" else uiState.availableFolders.firstOrNull { it.id == newParentId }?.name ?: "folder"
-                                        setBanner("Moved ${nodes.size} item(s) to '$destLabel'.")
-                                    }
-                                    .onFailure { setBanner("Move failed: ${it.message}") }
+                                val res = controller.bulkMove(nodes.map { it.id }, newParentId)
+                                val destLabel = if (newParentId == null) "My Drive" else uiState.availableFolders.firstOrNull { it.id == newParentId }?.name ?: "folder"
+                                if (res.failedNames.isEmpty()) {
+                                    setBanner("Moved ${res.movedCount} item(s) to '$destLabel'.")
+                                } else {
+                                    setBanner("Moved ${res.movedCount} of ${nodes.size} item(s). Failed: ${res.failedNames.take(3).joinToString(", ")}")
+                                }
                             }
                         },
                         onSetNodesStarred = { nodes, starred ->
@@ -1150,9 +1177,13 @@ fun main() = application {
                         onCancelTransfer = { transferId ->
                             val wasUploading = controller.getTransfer(transferId)?.state == "uploading"
                             if (wasUploading) cancelActiveDrain()
-                            controller.cancelTransfer(transferId)
-                            statusBanner = "Transfer cancelled."
-                            if (wasUploading) triggerQueueDrain(controller)
+                            scope.launch(Dispatchers.IO) {
+                                controller.cancelTransfer(transferId)
+                                withContext(Dispatchers.Main) {
+                                    statusBanner = "Transfer cancelled."
+                                    if (wasUploading) triggerQueueDrain(controller)
+                                }
+                            }
                         },
                         onClearCompletedTransfers = {
                             controller.clearCompletedTransfers()
@@ -1162,8 +1193,8 @@ fun main() = application {
                         localCacheBytes = localCacheBytes,
                         onClearLocalCache = {
                             scope.launch(Dispatchers.IO) {
-                                val cleared = clearLocalCacheDirs(baseDir)
-                                val remaining = computeLocalCacheBytes(baseDir)
+                                val cleared = DriveCache.clear(baseDir)
+                                val remaining = DriveCache.size(baseDir)
                                 withContext(Dispatchers.Main) { localCacheBytes = remaining }
                                 setBanner("Cleared ${formatCacheMb(cleared)} of local cached files. Your cloud files remain safe in Telegram.")
                             }
@@ -1203,9 +1234,13 @@ fun main() = application {
                                 val res = runCatching { controller.changeVaultPassword(newPw) }.also { newPw.zeroize() }
                                 res.onSuccess { rotated ->
                                     val updated = sessionConfig.copy(vaultHeaderJson = configStore.encodeVaultHeader(rotated))
-                                    configStore.save(updated)
+                                    val savedLocally = configStore.save(updated)
                                     withContext(Dispatchers.Main) { activeHeader = rotated; sessionConfig = updated }
-                                    setBanner("Vault password updated and new header pinned.")
+                                    if (savedLocally) {
+                                        setBanner("Vault password updated and new header pinned.")
+                                    } else {
+                                        setBanner("Password updated online, but local config save failed. Check disk/keyring and unlock with your new password next time.")
+                                    }
                                 }.onFailure { err -> setBanner("Password change failed: ${err.message}") }
                             }
                         },
@@ -1243,31 +1278,6 @@ fun main() = application {
             onClose = { activePlayerSession = null }
         )
     }
-}
-
-private fun computeLocalCacheBytes(baseDir: File): Long {
-    var total = 0L
-    for (name in listOf("tdlib-files", "thumb_cache", "tmp")) {
-        val dir = File(baseDir, name)
-        if (dir.isDirectory) {
-            dir.walkTopDown().filter { it.isFile }.forEach { total += it.length() }
-        }
-    }
-    return total
-}
-
-private fun clearLocalCacheDirs(baseDir: File): Long {
-    val before = computeLocalCacheBytes(baseDir)
-    for (name in listOf("tdlib-files", "thumb_cache", "tmp")) {
-        val dir = File(baseDir, name)
-        if (dir.isDirectory) {
-            dir.listFiles()?.forEach { child ->
-                runCatching { child.deleteRecursively() }
-            }
-        }
-    }
-    val after = computeLocalCacheBytes(baseDir)
-    return (before - after).coerceAtLeast(0L)
 }
 
 private fun formatCacheMb(bytes: Long): String = "%.2f MB".format(bytes / (1024.0 * 1024.0))
@@ -1418,14 +1428,20 @@ private fun DesktopOnboardingScreen(
         busy = true
         statusLog = "Paired! Connecting to Telegram..."
         scope.launch(Dispatchers.IO) {
-            val (cfgWithKey, dbKey) = configStore.getOrCreateTdlibDbKey(
-                initialConfig.copy(
-                    apiId = payload.apiId,
-                    apiHash = payload.apiHash,
-                    channelChatId = payload.channelChatId,
-                    channelTitle = payload.channelTitle
+            val (cfgWithKey, dbKey) = try {
+                configStore.getOrCreateTdlibDbKey(
+                    initialConfig.copy(
+                        apiId = payload.apiId,
+                        apiHash = payload.apiHash,
+                        channelChatId = payload.channelChatId,
+                        channelTitle = payload.channelTitle
+                    )
                 )
-            )
+            } catch (e: Exception) {
+                setLog(e.message ?: "Session save failed")
+                setBusy(false)
+                return@launch
+            }
             try {
                 configStore.save(cfgWithKey)
                 withContext(Dispatchers.Main) { onConfigUpdated(cfgWithKey) }
@@ -1585,7 +1601,13 @@ private fun DesktopOnboardingScreen(
                                     busy = true
                                     statusLog = "Connecting to Telegram..."
                                     scope.launch(Dispatchers.IO) {
-                                        val (cfgWithKey, dbKey) = configStore.getOrCreateTdlibDbKey(initialConfig.copy(apiId = creds.apiId, apiHash = creds.apiHash))
+                                        val (cfgWithKey, dbKey) = try {
+                                            configStore.getOrCreateTdlibDbKey(initialConfig.copy(apiId = creds.apiId, apiHash = creds.apiHash))
+                                        } catch (e: Exception) {
+                                            setLog(e.message ?: "Session save failed")
+                                            setBusy(false)
+                                            return@launch
+                                        }
                                         try {
                                             configStore.save(cfgWithKey)
                                             withContext(Dispatchers.Main) { onConfigUpdated(cfgWithKey) }

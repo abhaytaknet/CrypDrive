@@ -10,7 +10,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.security.MessageDigest
 
 /**
@@ -19,8 +18,8 @@ import java.security.MessageDigest
  * to trigger mandatory updates across Windows, Linux, and Android automatically.
  */
 object GitHubUpdateConfig {
-    const val CURRENT_VERSION: String = "1.0.1"
-    const val CURRENT_VERSION_CODE: Int = 10001
+    const val CURRENT_VERSION: String = "1.0.2"
+    const val CURRENT_VERSION_CODE: Int = 10002
     const val GITHUB_OWNER: String = "abhaytaknet"
     const val GITHUB_REPO: String = "CrypDrive"
 
@@ -45,7 +44,7 @@ data class AvailableUpdate(
     val downloadUrl: String,
     val assetName: String,
     val sizeBytes: Long,
-    val sha256Hex: String?,
+    val sha256Hex: String,
     val htmlUrl: String,
     val isMandatory: Boolean = true
 )
@@ -161,6 +160,8 @@ object GitHubUpdateManager {
             ?.lowercase()
             ?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
 
+            ?: return UpdateCheckResult.Unavailable("Installer is missing a valid SHA-256 digest.")
+
         val notes = release.body?.trim().orEmpty()
             .ifBlank { "New mandatory CrypDrive update with improvements and fixes." }
 
@@ -228,18 +229,31 @@ object GitHubUpdateManager {
     }
 
     /**
-     * Streams the update installer over HTTPS with redirect-host validation and optional SHA-256 verification.
+     * Streams the update installer over HTTPS with redirect-host validation and mandatory SHA-256 verification.
      */
+    suspend fun verifyInstaller(update: AvailableUpdate, file: File) = withContext(Dispatchers.IO) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { stream ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        check(actual.equals(update.sha256Hex, ignoreCase = true)) { "Installer verification failed." }
+    }
+
     suspend fun downloadUpdate(
         update: AvailableUpdate,
         destinationFile: File,
         onProgress: (UpdateDownloadProgress) -> Unit
     ): File = withContext(Dispatchers.IO) {
+        require(update.sha256Hex.matches(Regex("[a-fA-F0-9]{64}"))) { "Missing update checksum" }
         destinationFile.parentFile?.mkdirs()
-        val partFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
-        if (partFile.exists()) partFile.delete()
-
         val conn = openValidatedConnection(update.downloadUrl, acceptHeader = "application/octet-stream")
+        val partFile = File.createTempFile("crypdrive-update-", ".part", destinationFile.absoluteFile.parentFile)
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -272,12 +286,9 @@ object GitHubUpdateManager {
                 }
             }
 
-            if (update.sha256Hex != null) {
-                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actualHex.equals(update.sha256Hex, ignoreCase = true)) {
-                    partFile.delete()
-                    throw SecurityException("Update checksum mismatch! Expected SHA-256 ${update.sha256Hex.take(12)}…, got ${actualHex.take(12)}….")
-                }
+            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualHex.equals(update.sha256Hex, ignoreCase = true)) {
+                throw SecurityException("Update checksum mismatch.")
             }
 
             if (destinationFile.exists()) destinationFile.delete()
@@ -311,7 +322,7 @@ object GitHubUpdateManager {
             if (!isAllowedHttpsUrl(currentUrl)) {
                 throw SecurityException("Blocked non-approved update host: $currentUrl")
             }
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val conn = (URI(currentUrl).toURL().openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS

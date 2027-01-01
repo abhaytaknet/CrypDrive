@@ -77,3 +77,9 @@ AAD = encodedHeader (43 bytes) || segmentIndex (uint32 BE, 4 bytes) || isFinalSe
 - **No trailing garbage**: Decryption rejects any unread bytes after the final segment.
 - **No chunk or file swapping**: Callers pass expected `(fileId, chunkIndex, chunkCount, objectType)` and `FileKey` wrapping binds `(fileId, versionId)` in AAD.
 - **Random-access seeking**: Segment `i` starts at byte offset `43 + i * (12 + segmentSize + 16)`, enabling range-based video playback without decrypting the full 64 MiB chunk.
+
+## Snapshot checkpoints
+
+Snapshot payload version 2 records the highest sequentially synced journal message after a serialized channel sync. The PDRV envelope and key derivation are unchanged. Version 1 checkpoints can skip changes from another device. When a v2 checkpoint cannot be used, the client tries older v2 snapshots and finally replays the channel journal from zero. Keep all journal messages, including entries older than pinned snapshots. A full replay needs the original journal and may take longer on large channels.
+
+An interrupted physical delete is retried from the originating device's encrypted local index during sync. Keep that index until cleanup completes. A full upload whose publication status is uncertain is retained on Telegram to avoid deleting a potentially live file.

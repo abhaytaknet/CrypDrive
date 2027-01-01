@@ -1581,7 +1581,7 @@ fun DriveDesktopWorkspace(
                     Text("Security & Account", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                     OutlinedButton(onClick = { showSettingsDialog = false; showChangePasswordDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("Change Vault Password") }
                     OutlinedButton(onClick = { showSettingsDialog = false; showShortcutsDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("Keyboard Shortcuts") }
-                    OutlinedButton(onClick = { showSettingsDialog = false; onCheckForUpdates() }, modifier = Modifier.fillMaxWidth()) { Text("Check for Updates (v1.0.1)") }
+                    OutlinedButton(onClick = { showSettingsDialog = false; onCheckForUpdates() }, modifier = Modifier.fillMaxWidth()) { Text("Check for Updates (v1.0.2)") }
                     OutlinedButton(onClick = { showSettingsDialog = false; showAboutDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("About & How to Use CrypDrive") }
                     Button(onClick = { showSettingsDialog = false; onLockNow() }, modifier = Modifier.fillMaxWidth()) { Text("Lock Vault Now") }
                     OutlinedButton(
@@ -1592,7 +1592,7 @@ fun DriveDesktopWorkspace(
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     Text(
-                        "CrypDrive v1.0.1 • Unofficial Telegram API client (not affiliated with Telegram). Playback engine: libVLC (LGPLv2.1+) & vlcj (GPLv3). Light mode.",
+                        "CrypDrive v1.0.2 • Unofficial Telegram API client (not affiliated with Telegram). Playback engine: libVLC (LGPLv2.1+) & vlcj (GPLv3). Light mode.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2262,7 +2262,7 @@ private fun DesktopAboutDialog(
                 }
                 Column {
                     Text("About CrypDrive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    Text("v1.0.1 • End-to-End Encrypted Personal Cloud Drive", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("v1.0.2 • End-to-End Encrypted Personal Cloud Drive", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         },
@@ -2321,7 +2321,7 @@ private fun DesktopAboutDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Text(
-                    "CrypDrive v1.0.1 is an unofficial client using the Telegram API (not affiliated with Telegram). Open-source components: libVLC (LGPLv2.1+), vlcj (GPLv3), TDLight Java, Bouncy Castle, ZXing, SQLDelight, SQLCipher, Compose Multiplatform.",
+                    "CrypDrive v1.0.2 is an unofficial client using the Telegram API (not affiliated with Telegram). Open-source components: libVLC (LGPLv2.1+), vlcj (GPLv3), TDLight Java, Bouncy Castle, ZXing, SQLDelight, SQLCipher, Compose Multiplatform.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

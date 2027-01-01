@@ -75,8 +75,10 @@ class SecurityHardeningTest {
         assertTrue(created.recoveryCode.toString().contains("redacted"))
 
         // Closing must zeroize internal buffers
+        val buffer = created.masterKey.withBytes { it }
         created.masterKey.close()
-        assertTrue(created.masterKey.copyBytes().all { it == 0.toByte() })
+        assertTrue(buffer.all { it == 0.toByte() })
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException::class.java) { created.masterKey.copyBytes() }
 
         fileKey.close()
         assertTrue(fileKey.copyBytes().all { it == 0.toByte() })

@@ -47,9 +47,8 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.exoplayer.source.SingleSampleMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -166,8 +165,6 @@ fun CrypDriveAndroidPlayerDialog(
             val curPos = player.currentPosition
             val wasPlaying = player.playWhenReady
             val factory = EncryptedMediaDataSource.Factory(streamSource)
-            val baseMedia = ProgressiveMediaSource.Factory(factory)
-                .createMediaSource(MediaItem.fromUri(Uri.parse("pdrive://media/${node.id}")))
             val mimeType = when (uri.toString().substringAfterLast('.', "").lowercase()) {
                 "vtt" -> MimeTypes.TEXT_VTT
                 "ass", "ssa" -> MimeTypes.TEXT_SSA
@@ -179,9 +176,13 @@ fun CrypDriveAndroidPlayerDialog(
                 .setLabel("External subtitle")
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build()
-            val subSource = SingleSampleMediaSource.Factory(DefaultDataSource.Factory(context))
-                .createMediaSource(subConfig, C.TIME_UNSET)
-            player.setMediaSource(MergingMediaSource(baseMedia, subSource))
+            val item = MediaItem.Builder()
+                .setUri(Uri.parse("pdrive://media/${node.id}"))
+                .setMimeType(resolvedMimeType)
+                .setSubtitleConfigurations(listOf(subConfig))
+                .build()
+            val sources = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, factory))
+            player.setMediaSource(sources.createMediaSource(item))
             player.seekTo(curPos)
             player.prepare()
             player.playWhenReady = wasPlaying

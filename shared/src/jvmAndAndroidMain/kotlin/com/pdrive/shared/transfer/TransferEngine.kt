@@ -31,7 +31,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
@@ -53,7 +52,7 @@ import java.util.UUID
 class TransferEngine(
     private val gateway: TelegramGateway,
     private val index: DriveIndexRepository,
-    private val masterKey: VaultMasterKey,
+    masterKey: VaultMasterKey,
     private val vaultId: String,
     private val chatId: Long,
     private val tempDir: File,
@@ -62,6 +61,36 @@ class TransferEngine(
     private val snapshotInterval: Int = DEFAULT_SNAPSHOT_INTERVAL,
     private val nowProvider: () -> Long = { System.currentTimeMillis() }
 ) {
+    @Volatile internal var sessionKey: VaultMasterKey? = masterKey
+        private set
+    private val masterKey get() = checkNotNull(sessionKey) { "Vault is locked" }
+
+    @Synchronized
+    internal fun replaceSessionKey(key: VaultMasterKey?) {
+        if (sessionKey === key) return
+        val previous = sessionKey
+        sessionKey = key
+        previous?.close()
+    }
+
+    private val journalMutex = Mutex()
+
+    internal suspend fun <T> withJournalLock(action: suspend () -> T) = journalMutex.withLock { action() }
+
+    private suspend fun drainDeletes() {
+        for (ids in index.pendingDeletes().chunked(100)) {
+            try {
+                gateway.deleteMessages(chatId, ids)
+                index.acknowledgeDeletes(ids)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Retry after the next channel sync. The journal is already committed.
+                break
+            }
+        }
+    }
+
     private val uploadMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
     private val b64 = Base64.getEncoder()
@@ -86,7 +115,9 @@ class TransferEngine(
         parentId: String?,
         targetName: String = sourceFile.name,
         mime: String? = null,
-        skipIfDuplicate: Boolean = false
+        skipIfDuplicate: Boolean = false,
+        cameraUri: String? = null,
+        cameraModified: Long = 0L
     ): EnqueueResult = withContext(Dispatchers.IO) {
         require(sourceFile.isFile) { "Source file does not exist" }
 
@@ -109,7 +140,7 @@ class TransferEngine(
         val totalBytes = sourceFile.length()
         val chunkCount = if (totalBytes == 0L) 1L else (totalBytes + chunkSizeBytes - 1L) / chunkSizeBytes
 
-        index.upsertTransfer(
+        index.enqueue(
             Transfers(
                 id = transferId,
                 direction = "upload",
@@ -130,7 +161,7 @@ class TransferEngine(
                 retry_at = null,
                 error = null,
                 created = nowProvider()
-            )
+            ), cameraUri, cameraModified
         )
 
         EnqueueResult.Queued(
@@ -147,7 +178,14 @@ class TransferEngine(
         onProgress: (transferId: String, progress: TransferProgress) -> Unit = { _, _ -> }
     ): TransferOutcome? = uploadMutex.withLock {
         val transfer = index.getNextRunnableTransfer(nowProvider()) ?: return null
-        return executeUploadTransfer(transfer, onProgress)
+        if (sessionKey == null) return null
+        return try {
+            executeUploadTransfer(transfer, onProgress)
+        } catch (locked: IllegalStateException) {
+            if (sessionKey != null) throw locked
+            index.resetStuckUploadingTransfers()
+            null
+        }
     }
 
     private suspend fun executeUploadTransfer(
@@ -155,6 +193,11 @@ class TransferEngine(
         onProgress: (String, TransferProgress) -> Unit
     ): TransferOutcome = withContext(Dispatchers.IO) {
         var transfer = initialTransfer
+        val existingNode = transfer.version_id?.let { index.versionNode(it) }
+        if (existingNode != null) {
+            index.completeUpload(transfer, existingNode)
+            return@withContext TransferOutcome.Completed(transfer.id, existingNode)
+        }
         val sourceFile = File(transfer.source)
         if (!sourceFile.isFile) {
             index.updateTransferState(
@@ -171,7 +214,6 @@ class TransferEngine(
         val currentHmac = computeContentHmac(sourceFile)
         val savedHmac = transfer.content_hmac
         if (savedHmac == null || !MessageDigest.isEqual(savedHmac, currentHmac) || sourceFile.length() != transfer.total_bytes) {
-            index.clearTransferChunks(transfer.id)
             val newFileId = CryptoPrimitives.randomBytes(ObjectHeader.FILE_ID_BYTES)
             val newVersionId = UUID.randomUUID().toString()
             val newKey = VaultKeyManager.generateFileKey()
@@ -195,7 +237,7 @@ class TransferEngine(
                 retry_at = null,
                 error = null
             )
-            index.upsertTransfer(transfer)
+            index.resetChangedUpload(transfer, initialTransfer.chunk_count)
         } else {
             index.updateTransferState(
                 id = transfer.id,
@@ -216,6 +258,10 @@ class TransferEngine(
             var doneBytes = transfer.done_bytes
 
             for (chunkIdx in transfer.next_chunk_index.toInt() until chunkCount) {
+                if (sessionKey == null) {
+                    index.updateTransferState(transfer.id, chunkIdx.toLong(), doneBytes, "queued")
+                    return@withContext TransferOutcome.Failed(transfer.id, "Vault is locked")
+                }
                 val offset = chunkIdx.toLong() * chunkSize
                 val plainLen = if (transfer.total_bytes == 0L) {
                     0L
@@ -337,6 +383,45 @@ class TransferEngine(
                 }
             }
 
+            // Re-verify the source file did NOT mutate (even with identical byte length!) between
+            // chunk reads before committing the AddFile journal entry with currentHmac.
+            if (!sourceFile.isFile || sourceFile.length() != transfer.total_bytes ||
+                !MessageDigest.isEqual(computeContentHmac(sourceFile), currentHmac)
+            ) {
+                val freshHmac = if (sourceFile.isFile) computeContentHmac(sourceFile) else null
+                if (freshHmac != null) {
+                    val newFileId = CryptoPrimitives.randomBytes(ObjectHeader.FILE_ID_BYTES)
+                    val newVersionId = UUID.randomUUID().toString()
+                    val newKey = VaultKeyManager.generateFileKey()
+                    val newWrappedKey = try {
+                        VaultKeyManager.wrapFileKey(masterKey, newFileId, newVersionId, newKey)
+                    } finally {
+                        newKey.close()
+                    }
+                    val newTotal = sourceFile.length()
+                    val newChunkCount = if (newTotal == 0L) 1L else (newTotal + transfer.chunk_size - 1L) / transfer.chunk_size
+                    index.resetChangedUpload(
+                        transfer.copy(
+                            file_id = newFileId,
+                            version_id = newVersionId,
+                            wrapped_file_key = newWrappedKey,
+                            content_hmac = freshHmac,
+                            total_bytes = newTotal,
+                            chunk_count = newChunkCount,
+                            next_chunk_index = 0L,
+                            done_bytes = 0L,
+                            state = "queued",
+                            retry_at = null,
+                            error = "Source file changed during upload; please retry."
+                        ),
+                        transfer.chunk_count
+                    )
+                } else {
+                    index.updateTransferState(transfer.id, chunkCount.toLong(), doneBytes, "failed", error = "Source file changed or disappeared during upload.")
+                }
+                return@withContext TransferOutcome.Failed(transfer.id, "Source file changed during upload; retry queued.")
+            }
+
             // ONLY after ALL chunks succeed: publish one encrypted AddFile journal entry
             val confirmedChunks = index.getTransferChunks(transfer.id).map {
                 ChunkRecord(
@@ -350,7 +435,7 @@ class TransferEngine(
                 "Confirmed chunk count mismatch (${confirmedChunks.size} != $chunkCount)"
             }
 
-            val nodeId = UUID.randomUUID().toString()
+            val nodeId = versionId
             val op = JournalOperation.AddFile(
                 nodeId = nodeId,
                 parentId = transfer.target_parent_id,
@@ -364,15 +449,20 @@ class TransferEngine(
                 chunks = confirmedChunks,
                 createdMillis = nowProvider()
             )
-            publishAndApplyJournal(op)
-            index.clearTransferChunks(transfer.id)
-
-            index.updateTransferState(
-                id = transfer.id,
-                nextChunkIndex = chunkCount.toLong(),
-                doneBytes = transfer.total_bytes,
-                state = "done"
-            )
+            if (sessionKey == null) {
+                index.updateTransferState(transfer.id, chunkCount.toLong(), doneBytes, "queued")
+                return@withContext TransferOutcome.Failed(transfer.id, "Vault is locked")
+            }
+            try {
+                publishAndApplyJournal(op)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                val reason = e.message ?: "Journal publication failed"
+                index.updateTransferState(transfer.id, chunkCount.toLong(), doneBytes, "failed", error = reason)
+                return@withContext TransferOutcome.Failed(transfer.id, reason)
+            }
+            index.completeUpload(transfer, nodeId)
             TransferOutcome.Completed(transferId = transfer.id, nodeId = nodeId)
         } finally {
             fileKey.close()
@@ -389,6 +479,7 @@ class TransferEngine(
         destinationFile: File,
         onProgress: (TransferProgress) -> Unit = {}
     ): File = withContext(Dispatchers.IO) {
+        require(!destinationFile.exists()) { "File already exists: ${destinationFile.name}" }
         val node = index.getNode(nodeId) ?: error("Node not found: $nodeId")
         val version = index.getLatestVersion(nodeId) ?: error("No version found for node: $nodeId")
         val chunks = index.getChunksForVersion(version.id)
@@ -401,6 +492,7 @@ class TransferEngine(
             var downloadedPlain = 0L
             FileOutputStream(tempPlain).use { plainOut ->
                 for (chunk in chunks) {
+                    check(sessionKey != null) { "Vault is locked" }
                     val tempCipher = File(tempDir, "dl_${UUID.randomUUID()}.pdrv")
                     try {
                         gateway.downloadDocumentByMessageId(
@@ -441,9 +533,10 @@ class TransferEngine(
                 throw TamperDetectedException("Final decrypted file HMAC mismatch")
             }
 
-            // 4. Atomically move verified plaintext to final destination
+            // Never request replacement of an existing local file.
+            check(sessionKey != null) { "Vault is locked" }
             destinationFile.parentFile?.mkdirs()
-            Files.move(tempPlain.toPath(), destinationFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.move(tempPlain.toPath(), destinationFile.toPath())
             destinationFile
         } catch (e: Exception) {
             tempPlain.delete()
@@ -457,9 +550,13 @@ class TransferEngine(
      * Encrypts and publishes a journal operation to the private Telegram channel with caption "journal",
      * applies it locally, and uploads + pins a full index snapshot every [snapshotInterval] entries.
      */
-    suspend fun publishAndApplyJournal(operation: JournalOperation): Long = withContext(Dispatchers.IO) {
+    suspend fun publishAndApplyJournal(operation: JournalOperation): Long = withJournalLock {
+        publishLocked(operation)
+    }
+
+    private suspend fun publishLocked(operation: JournalOperation): Long = withContext(Dispatchers.IO) {
         val entry = JournalEntryPayload(
-            opId = UUID.randomUUID().toString(),
+            opId = (operation as? JournalOperation.AddFile)?.versionId ?: UUID.randomUUID().toString(),
             timestampMillis = nowProvider(),
             operation = operation
         )
@@ -477,15 +574,23 @@ class TransferEngine(
             )
             tempFile.writeBytes(encrypted)
             val confirmed = gateway.uploadDocument(chatId, tempFile.absolutePath, CaptionType.JOURNAL)
-            index.applyJournalEntry(confirmed.finalMessageId, entry)
+            index.applyPublished(confirmed.finalMessageId, entry)
+            if (operation is JournalOperation.PermanentDeleteNode) drainDeletes()
 
             // Note: do NOT advance last_synced_message_id here. Another device may have published a
             // journal entry with a lower messageId that we have not fetched yet; only syncJournalFromChannel()
             // and rebuildIndex() advance last_synced_message_id sequentially with zero gaps.
             val entriesSinceSnapshot = index.getEntriesSinceSnapshot() + 1
             if (entriesSinceSnapshot >= snapshotInterval) {
-                publishPinnedSnapshot()
-                index.setEntriesSinceSnapshot(0)
+                try {
+                    snapshotLocked()
+                    index.setEntriesSinceSnapshot(0)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // Snapshot failure must never cause the committed operation to be published twice.
+                    index.setEntriesSinceSnapshot(snapshotInterval)
+                }
             } else {
                 index.setEntriesSinceSnapshot(entriesSinceSnapshot)
             }
@@ -500,7 +605,13 @@ class TransferEngine(
     /**
      * Encrypts the full local index snapshot, uploads it with caption "snapshot", and pins it.
      */
-    suspend fun publishPinnedSnapshot(): Long = withContext(Dispatchers.IO) {
+    suspend fun publishPinnedSnapshot(): Long = withJournalLock { snapshotLocked() }
+
+    private suspend fun snapshotLocked(): Long = withContext(Dispatchers.IO) {
+        syncLocked()
+        check(index.getLastSyncedMessageId() == index.getLastAppliedMessageId()) {
+            "Channel history has not caught up to local changes"
+        }
         val snapshot = index.exportSnapshot(vaultId, nowProvider())
         val payloadBytes = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
         val journalKey = VaultKeyManager.deriveJournalKey(masterKey, vaultId)
@@ -528,16 +639,37 @@ class TransferEngine(
      * Fetches and applies any journal entries posted to the private channel after our last applied message_id,
      * strictly in ascending Telegram message_id order.
      */
-    suspend fun syncJournalFromChannel(): Int = withContext(Dispatchers.IO) {
+    suspend fun syncJournalFromChannel(): Int = withJournalLock {
+        val count = syncLocked()
+        drainDeletes()
+        count
+    }
+
+    private suspend fun syncLocked(): Int = withContext(Dispatchers.IO) {
+        check(sessionKey != null) { "Vault is locked" }
         val lastSynced = index.getLastSyncedMessageId()
         val messages = gateway.listMessagesAfter(chatId, lastSynced, CaptionType.JOURNAL)
         if (messages.isEmpty()) return@withContext 0
 
+        // Local writes are optimistic. An unseen earlier operation can change name
+        // conflicts or ordering. Replay in channel order rather than applying it last.
+        val applied = index.appliedSince(lastSynced)
+        val latestLocal = applied.maxOrNull() ?: lastSynced
+        val newMessages = messages.filter { it.messageId !in applied }
+        if (newMessages.any { it.messageId < latestLocal }) {
+            val counter = index.getEntriesSinceSnapshot()
+            com.pdrive.shared.restore.VaultRestoreService.rebuildIndex(
+                gateway, chatId, masterKey, vaultId, index, tempDir
+            )
+            index.setEntriesSinceSnapshot(counter)
+            return@withContext newMessages.size
+        }
+
         val journalKey = VaultKeyManager.deriveJournalKey(masterKey, vaultId)
         var appliedCount = 0
-        var highestSeen = lastSynced
+        val highestSeen = messages.maxOf { it.messageId }
         try {
-            for (msg in messages) {
+            for (msg in newMessages.sortedBy { it.messageId }) {
                 val tempCipher = File(tempDir, "sync_${UUID.randomUUID()}.pdrv")
                 try {
                     gateway.downloadDocumentByMessageId(chatId, msg.messageId, tempCipher.absolutePath)
@@ -549,9 +681,6 @@ class TransferEngine(
                     val entry = json.decodeFromString<JournalEntryPayload>(String(plaintext, Charsets.UTF_8))
                     if (index.applyJournalEntry(msg.messageId, entry)) {
                         appliedCount++
-                    }
-                    if (msg.messageId > highestSeen) {
-                        highestSeen = msg.messageId
                     }
                 } finally {
                     tempCipher.delete()
@@ -596,11 +725,15 @@ class TransferEngine(
         index.resetStuckUploadingTransfers()
     }
 
-    fun cancelTransfer(transferId: String) {
-        val transfer = index.getTransfer(transferId) ?: return
-        if (transfer.state == "done") return
-        index.clearTransferChunks(transferId)
-        index.deleteTransfer(transferId)
+    suspend fun cancelTransfer(transferId: String) = uploadMutex.withLock {
+        withJournalLock {
+            val transfer = index.getTransfer(transferId) ?: return@withJournalLock
+            if (transfer.state == "done") return@withJournalLock
+            // A full set may already have been published if Telegram lost the acknowledgement.
+            val partial = index.getTransferChunks(transferId).size.toLong() < transfer.chunk_count
+            index.discardUpload(transferId, cleanup = partial)
+            drainDeletes()
+        }
     }
 
     fun clearCompletedTransfers() {

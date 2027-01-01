@@ -18,11 +18,19 @@ class VaultMasterKey(
         }
     }
 
-    internal fun raw(): ByteArray = keyBytes
+    private var closed = false
 
-    fun copyBytes(): ByteArray = keyBytes.copyOf()
+    @Synchronized
+    internal fun <T> withBytes(action: (ByteArray) -> T): T {
+        check(!closed) { "Vault is locked" }
+        return action(keyBytes)
+    }
 
+    fun copyBytes(): ByteArray = withBytes { it.copyOf() }
+
+    @Synchronized
     override fun close() {
+        closed = true
         keyBytes.zeroize()
     }
 
@@ -117,14 +125,14 @@ object VaultKeyManager {
             parallelism = kdf.parallelism
         )
         val passwordWrapped = try {
-            wrapWithAad(passwordKek, masterKey.raw(), "$PASSWORD_WRAP_AAD_PREFIX$vaultId".toByteArray())
+            masterKey.withBytes { key -> wrapWithAad(passwordKek, key, "$PASSWORD_WRAP_AAD_PREFIX$vaultId".toByteArray()) }
         } finally {
             passwordKek.zeroize()
         }
 
         val recoveryKek = deriveRecoveryKek(recoveryCode, vaultId)
         val recoveryWrapped = try {
-            wrapWithAad(recoveryKek, masterKey.raw(), "$RECOVERY_WRAP_AAD_PREFIX$vaultId".toByteArray())
+            masterKey.withBytes { key -> wrapWithAad(recoveryKek, key, "$RECOVERY_WRAP_AAD_PREFIX$vaultId".toByteArray()) }
         } finally {
             recoveryKek.zeroize()
         }
@@ -224,7 +232,7 @@ object VaultKeyManager {
             parallelism = newKdf.parallelism
         )
         val newWrapped = try {
-            wrapWithAad(newKek, masterKey.raw(), "$PASSWORD_WRAP_AAD_PREFIX${currentHeader.vaultId}".toByteArray())
+            masterKey.withBytes { key -> wrapWithAad(newKek, key, "$PASSWORD_WRAP_AAD_PREFIX${currentHeader.vaultId}".toByteArray()) }
         } finally {
             newKek.zeroize()
         }
@@ -244,7 +252,7 @@ object VaultKeyManager {
         require(fileId.size == ObjectHeader.FILE_ID_BYTES)
         val nonce = CryptoPrimitives.randomBytes(CryptoPrimitives.NONCE_BYTES)
         val aad = fileKeyAad(fileId, versionId)
-        val ct = CryptoPrimitives.aesGcmEncrypt(masterKey.raw(), nonce, fileKey.raw(), aad)
+        val ct = masterKey.withBytes { key -> CryptoPrimitives.aesGcmEncrypt(key, nonce, fileKey.raw(), aad) }
         return nonce + ct
     }
 
@@ -256,18 +264,14 @@ object VaultKeyManager {
         val nonce = wrappedBlob.copyOfRange(0, CryptoPrimitives.NONCE_BYTES)
         val ct = wrappedBlob.copyOfRange(CryptoPrimitives.NONCE_BYTES, wrappedBlob.size)
         val aad = fileKeyAad(fileId, versionId)
-        return FileKey(CryptoPrimitives.aesGcmDecrypt(masterKey.raw(), nonce, ct, aad))
+        return FileKey(masterKey.withBytes { key -> CryptoPrimitives.aesGcmDecrypt(key, nonce, ct, aad) })
     }
 
     /**
      * Domain-separated subkeys derived from the Vault Master Key via HKDF-SHA256.
      */
     fun deriveIndexDbKeyHex(masterKey: VaultMasterKey, vaultId: String): String {
-        val key = CryptoPrimitives.hkdfSha256(
-            ikm = masterKey.raw(),
-            salt = vaultId.toByteArray(),
-            info = "pdrive:v1:subkey:sqlcipher-index".toByteArray()
-        )
+        val key = deriveSubkey(masterKey, vaultId, "sqlcipher-index")
         return try {
             key.toHexString()
         } finally {
@@ -275,28 +279,23 @@ object VaultKeyManager {
         }
     }
 
+    private fun deriveSubkey(masterKey: VaultMasterKey, vaultId: String, domain: String): ByteArray =
+        masterKey.withBytes { key ->
+            CryptoPrimitives.hkdfSha256(
+                ikm = key,
+                salt = vaultId.toByteArray(),
+                info = "pdrive:v1:subkey:$domain".toByteArray()
+            )
+        }
+
     fun deriveTdlibDbKey(masterKey: VaultMasterKey, vaultId: String): ByteArray =
-        CryptoPrimitives.hkdfSha256(
-            ikm = masterKey.raw(),
-            salt = vaultId.toByteArray(),
-            info = "pdrive:v1:subkey:tdlib-db".toByteArray()
-        )
+        deriveSubkey(masterKey, vaultId, "tdlib-db")
 
     fun deriveContentHmacKey(masterKey: VaultMasterKey, vaultId: String): ByteArray =
-        CryptoPrimitives.hkdfSha256(
-            ikm = masterKey.raw(),
-            salt = vaultId.toByteArray(),
-            info = "pdrive:v1:subkey:content-hmac".toByteArray()
-        )
+        deriveSubkey(masterKey, vaultId, "content-hmac")
 
     fun deriveJournalKey(masterKey: VaultMasterKey, vaultId: String): FileKey =
-        FileKey(
-            CryptoPrimitives.hkdfSha256(
-                ikm = masterKey.raw(),
-                salt = vaultId.toByteArray(),
-                info = "pdrive:v1:subkey:journal-and-snapshot".toByteArray()
-            )
-        )
+        FileKey(deriveSubkey(masterKey, vaultId, "journal-and-snapshot"))
 
     private fun deriveRecoveryKek(recoveryCode: RecoveryCode, vaultId: String): ByteArray {
         val raw = recoveryCode.copyRawBytes()

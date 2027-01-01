@@ -52,7 +52,7 @@ fun AndroidMandatoryUpdateScreen(
     BackHandler(enabled = true) { }
 
     fun launchApkInstall(apkFile: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
             needsInstallPermission = true
             statusText = "Allow 'Install unknown apps' for CrypDrive, then return and tap Install Update."
             runCatching {
@@ -75,12 +75,6 @@ fun AndroidMandatoryUpdateScreen(
     }
 
     fun startUpdateFlow() {
-        val existing = downloadedApk
-        if (existing != null && existing.isFile && existing.length() > 0L) {
-            runCatching { launchApkInstall(existing) }
-                .onFailure { errorText = it.message ?: "Could not open installer." }
-            return
-        }
         if (downloading) return
         downloading = true
         errorText = null
@@ -90,12 +84,17 @@ fun AndroidMandatoryUpdateScreen(
                 val updatesDir = File(context.cacheDir, "updates").also { it.mkdirs() }
                 val safeName = update.assetName.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val dest = File(updatesDir, safeName)
-                val apk = GitHubUpdateManager.downloadUpdate(update, dest) { p ->
+                val existing = downloadedApk
+                val apk = if (existing != null && existing.isFile) {
+                    downloadedApk = null
+                    GitHubUpdateManager.verifyInstaller(update, existing)
+                    existing
+                } else GitHubUpdateManager.downloadUpdate(update, dest) { p ->
                     progress = p
                 }
                 downloadedApk = apk
                 downloading = false
-                statusText = if (update.sha256Hex != null) "Verified SHA-256! Opening installer..." else "Opening installer..."
+                statusText = "Verified SHA-256! Opening installer..."
                 launchApkInstall(apk)
             }.onFailure { err ->
                 downloading = false

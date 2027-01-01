@@ -552,7 +552,7 @@ fun DriveMainScreen(
                             modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
                         )
                         Text(
-                            text = "${formatBytes(state.storageUsedBytes)} used • Unlimited Telegram Vault",
+                            text = "${formatBytes(state.storageUsedBytes)} used • Private Telegram Vault",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1312,7 +1312,7 @@ fun DriveMainScreen(
                     )
                     Column {
                         Text("About CrypDrive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        Text("v1.0.1 • Android", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("v1.0.2 • Android", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             },
@@ -1576,7 +1576,7 @@ fun DriveMainScreen(
                     OutlinedButton(
                         onClick = { showSettingsDialog = false; onCheckForUpdates() },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    ) { Text("Check for Updates (v1.0.1)") }
+                    ) { Text("Check for Updates (v1.0.2)") }
                     OutlinedButton(
                         onClick = { showSettingsDialog = false; showAboutDialog = true },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -2054,110 +2054,6 @@ private fun AndroidFilePreviewDialog(
 }
 
 @Composable
-private fun TransferListPane(
-    transfers: List<Transfers>,
-    downloads: List<DownloadTransferItem>,
-    uploadSpeedBytesPerSec: Long,
-    onPause: (String) -> Unit,
-    onResume: (String) -> Unit,
-    onPauseAll: () -> Unit,
-    onResumeAll: () -> Unit,
-    onRetry: (String) -> Unit,
-    onRetryAllFailed: () -> Unit,
-    onCancel: (String) -> Unit,
-    onClearCompleted: () -> Unit
-) {
-    if (transfers.isEmpty() && downloads.isEmpty()) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Filled.SwapVert, null, modifier = Modifier.size(52.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
-                Text(stringResource(R.string.empty_transfers), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        return
-    }
-    val hasActive = transfers.any { it.state == "uploading" || it.state == "queued" || it.state == "waiting" }
-    val hasPaused = transfers.any { it.state == "paused" }
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (hasActive) OutlinedButton(onClick = onPauseAll) { Text("Pause All") }
-            if (hasPaused) OutlinedButton(onClick = onResumeAll) { Text("Resume All") }
-            if (transfers.any { it.state == "failed" }) OutlinedButton(onClick = onRetryAllFailed) { Text("Retry Failed") }
-            if (transfers.any { it.state == "done" } || downloads.any { it.state != "downloading" }) {
-                TextButton(onClick = onClearCompleted) { Text("Clear Done") }
-            }
-        }
-        LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (downloads.isNotEmpty()) {
-                item { Text("Downloads (${downloads.size})", fontWeight = FontWeight.Bold) }
-                items(downloads, key = { "dl_${it.id}" }) { d ->
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(d.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${d.state} • ${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            val prog = if (d.totalBytes > 0L) (d.doneBytes.toFloat() / d.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-                            LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth())
-                            if (!d.error.isNullOrBlank()) Text(d.error!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-            }
-            if (transfers.isNotEmpty()) {
-                item { Text("Uploads (${transfers.size})", fontWeight = FontWeight.Bold) }
-                items(transfers, key = { "ul_${it.id}" }) { t ->
-                    val etaText = if (t.state == "uploading" && uploadSpeedBytesPerSec > 0L && t.total_bytes > t.done_bytes) {
-                        val secs = ((t.total_bytes - t.done_bytes) / uploadSpeedBytesPerSec).coerceAtLeast(1L)
-                        " • ETA ${formatEta(secs)}"
-                    } else ""
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(t.target_name ?: t.source, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                text = "${t.state} • ${formatBytes(t.done_bytes)} / ${formatBytes(t.total_bytes)}$etaText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            val progress = if (t.total_bytes > 0L) (t.done_bytes.toFloat() / t.total_bytes.toFloat()).coerceIn(0f, 1f) else 0f
-                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                            val errorText = t.error
-                            if (!errorText.isNullOrBlank()) {
-                                Text(errorText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                            }
-                            if (t.state != "done") {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (t.state == "uploading" || t.state == "queued" || t.state == "waiting") {
-                                        OutlinedButton(onClick = { onPause(t.id) }) { Text("Pause") }
-                                    }
-                                    if (t.state == "paused") {
-                                        Button(onClick = { onResume(t.id) }) { Text("Resume") }
-                                    }
-                                    if (t.state == "failed" || t.state == "waiting") {
-                                        OutlinedButton(onClick = { onRetry(t.id) }) { Text("Retry") }
-                                    }
-                                    TextButton(onClick = { onCancel(t.id) }) {
-                                        Text(stringResource(R.string.action_cancel), color = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun formatEta(seconds: Long): String = when {
-    seconds < 60L -> "${seconds}s"
-    seconds < 3600L -> "${seconds / 60L}m ${seconds % 60L}s"
-    else -> "${seconds / 3600L}h ${(seconds % 3600L) / 60L}m"
-}
-
-@Composable
 private fun SheetActionRow(
     icon: ImageVector,
     label: String,
@@ -2177,7 +2073,7 @@ private fun SheetActionRow(
     }
 }
 
-private fun formatBytes(bytes: Long): String {
+internal fun formatBytes(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024.0) return "%.1f KB".format(kb)

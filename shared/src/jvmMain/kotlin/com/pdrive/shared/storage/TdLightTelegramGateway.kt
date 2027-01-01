@@ -5,7 +5,6 @@ import com.pdrive.shared.config.TelegramApiCredentials
 import it.tdlight.ClientFactory
 import it.tdlight.ExceptionHandler
 import it.tdlight.Init
-import it.tdlight.Log
 import it.tdlight.ResultHandler
 import it.tdlight.TelegramClient
 import it.tdlight.jni.TdApi
@@ -66,8 +65,6 @@ class TdLightTelegramGateway : TelegramGateway {
         private fun ensureNativeInit() {
             if (nativeInitialized.compareAndSet(false, true)) {
                 Init.init()
-                // Silence verbose TDLib logs so phone numbers, codes, or API hashes are never written
-                Log.setVerbosityLevel(0)
             }
         }
     }
@@ -111,6 +108,9 @@ class TdLightTelegramGateway : TelegramGateway {
                 _authState.value = AuthState.Error(ex.message ?: "TDLib default exception")
             }
         )
+
+        // Keep TDLib logging quiet before starting authorization.
+        tdClient.execute(TdApi.SetLogVerbosityLevel(0))
 
         // Trigger initial authorization state update
         tdClient.send(TdApi.GetAuthorizationState()) { result ->
@@ -560,7 +560,7 @@ class TdLightTelegramGateway : TelegramGateway {
                         else -> "Desktop"
                     }
                     systemVersion = System.getProperty("os.name", "Desktop")
-                    applicationVersion = "1.0.1"
+                    applicationVersion = "1.0.2"
                 }
 
                 client?.send(params) { res ->

@@ -22,7 +22,7 @@ This document summarizes the security hardening audit performed across **Persona
 - `LocalLoopbackMediaServer` binds strictly to `InetAddress.getLoopbackAddress()` (`127.0.0.1`) on an ephemeral port (`0`), rejects any non-loopback client address, verifies 256-bit random session tokens in constant time (`MessageDigest.isEqual`), sets `Cache-Control: no-store`, and revokes all tokens and shuts down on `close()`.
 
 ## 5. Automated Test Coverage Verified
-All checks are covered by 26 automated JUnit 5 tests in `:shared:jvmTest` (26 passed, 0 failed, 0 skipped):
+This historical review covered the original Phase 7 tests. See the current Gradle reports and `ReliabilityTest` for later recovery, deletion and session tests. These checks are not an independent audit.
 - `PdrvObjectCipherTest` (6 tests): 43-byte header, round-trip, multi-segment, random-access single-segment decrypt, wrong key, bit-flip tamper, truncation, trailing-byte rejection.
 - `VaultKeyManagerTest` (5 tests): Argon2id create/unlock, wrong password, recovery code create/parse/checksum/partial-group verification, password change without re-encrypting files, file-key AAD transplant rejection.
 - `SqlCipherDriverTest` (1 test): encrypted SQLDelight/SQLCipher database persists rows, hides the SQLite header and plaintext filenames on disk, and rejects wrong keys.

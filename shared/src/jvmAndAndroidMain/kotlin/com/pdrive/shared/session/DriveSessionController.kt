@@ -110,6 +110,11 @@ data class DriveUiState(
     val errorMessage: String? = null
 )
 
+data class BulkMoveResult(
+    val movedCount: Int,
+    val failedNames: List<String>
+)
+
 /**
  * Shared Drive state & use-case controller for both Android (Phase 4) and Windows (Phase 5).
  * Manages navigation, search, sorting, file/folder mutations, 30-day trash purge,
@@ -120,12 +125,13 @@ class DriveSessionController(
     private val index: DriveIndexRepository,
     private val engine: TransferEngine,
     private var header: VaultHeader,
-    private var masterKey: VaultMasterKey?,
+    masterKey: VaultMasterKey?,
     private val chatId: Long,
     private val tempDir: File,
     private val autoLockTimeoutMillis: Long = DEFAULT_AUTO_LOCK_MILLIS,
     private val nowProvider: () -> Long = { System.currentTimeMillis() }
 ) {
+    private val masterKey get() = engine.sessionKey
     private val _state = MutableStateFlow(DriveUiState(isLocked = masterKey == null))
     val state: StateFlow<DriveUiState> = _state.asStateFlow()
 
@@ -137,6 +143,7 @@ class DriveSessionController(
     }
 
     init {
+        engine.replaceSessionKey(masterKey)
         if (masterKey != null) {
             refresh()
         }
@@ -186,15 +193,13 @@ class DriveSessionController(
      * Immediately locks the vault and zeroizes the in-memory VaultMasterKey.
      */
     fun lockVault() {
-        masterKey?.close()
-        masterKey = null
+        engine.replaceSessionKey(null)
         backgroundedAtMillis = null
         _state.update {
-            it.copy(
+            DriveUiState(
                 isLocked = true,
-                items = emptyList(),
-                recentItems = emptyList(),
-                availableFolders = emptyList(),
+                isDarkTheme = it.isDarkTheme,
+                isGridView = it.isGridView,
                 statusMessage = "Vault locked"
             )
         }
@@ -204,8 +209,7 @@ class DriveSessionController(
      * Restores an unlocked VaultMasterKey after biometric or password authentication.
      */
     fun unlockWithKey(unlockedKey: VaultMasterKey) {
-        masterKey?.close()
-        masterKey = unlockedKey
+        engine.replaceSessionKey(unlockedKey)
         backgroundedAtMillis = null
         _state.update { it.copy(isLocked = false, errorMessage = null, statusMessage = "Vault unlocked") }
         refresh()
@@ -324,7 +328,7 @@ class DriveSessionController(
         val sorted = sortItems(filtered, current.sortOrder, current.sortReversed)
         val stats = computeStorageStats(allNodes)
         _state.update {
-            it.copy(
+            if (it.isLocked) it else it.copy(
                 items = sorted,
                 recentItems = index.listRecent(10L),
                 availableFolders = index.listAllFolders(),
@@ -395,14 +399,9 @@ class DriveSessionController(
 
     /**
      * Permanently deletes a trashed node and its entire descendant subtree (if it is a folder):
-     * deletes all Telegram chunk messages first, then publishes a PermanentDeleteNode journal entry.
+     * commit the journal first and then retry physical cleanup independently.
      */
     suspend fun permanentlyDeleteNode(nodeId: String) {
-        val subtreeIds = index.collectSubtreeIds(nodeId)
-        val messageIds = subtreeIds.flatMap { index.getMessageIdsForNode(it) }.distinct()
-        if (messageIds.isNotEmpty()) {
-            gateway.deleteMessages(chatId, messageIds)
-        }
         engine.publishAndApplyJournal(
             JournalOperation.PermanentDeleteNode(nodeId = nodeId, deletedMillis = nowProvider())
         )
@@ -549,8 +548,10 @@ class DriveSessionController(
         refresh()
     }
 
-    fun cancelTransfer(transferId: String) {
+    suspend fun cancelTransfer(transferId: String) {
+        val transfer = index.getTransfer(transferId)
         engine.cancelTransfer(transferId)
+        if (transfer != null && index.getTransfer(transferId) == null) cleanupCopyStaging(transfer)
         refresh()
     }
 
@@ -568,10 +569,15 @@ class DriveSessionController(
         }
     }
 
-    suspend fun bulkMove(nodeIds: Collection<String>, newParentId: String?) {
+    suspend fun bulkMove(nodeIds: Collection<String>, newParentId: String?): BulkMoveResult {
+        var moved = 0
+        val failed = mutableListOf<String>()
         for (id in nodeIds) {
-            runCatching { moveNode(id, newParentId) }
+            val label = index.getNode(id)?.name ?: id
+            val res = runCatching { moveNode(id, newParentId) }
+            if (res.isSuccess) moved++ else failed.add(label)
         }
+        return BulkMoveResult(movedCount = moved, failedNames = failed)
     }
 
     suspend fun bulkTrash(nodeIds: Collection<String>) {
@@ -612,13 +618,21 @@ class DriveSessionController(
             "${UUID.randomUUID()}_$safeName"
         )
         engine.downloadFile(nodeId, stagedFile)
-        val result = engine.enqueueUpload(
-            sourceFile = stagedFile,
-            parentId = node.parent_id,
-            targetName = "Copy of ${node.name}",
-            mime = node.mime,
-            skipIfDuplicate = false
-        )
+        val result = try {
+            engine.enqueueUpload(
+                sourceFile = stagedFile,
+                parentId = node.parent_id,
+                targetName = "Copy of ${node.name}",
+                mime = node.mime,
+                skipIfDuplicate = false
+            )
+        } catch (t: Throwable) {
+            stagedFile.delete()
+            throw t
+        }
+        if (result !is EnqueueResult.Queued) {
+            stagedFile.delete()
+        }
         refresh()
         return result
     }
@@ -758,6 +772,10 @@ class DriveSessionController(
 
     private fun cleanupCopyStagingIfOwned(transferId: String) {
         val transfer = index.getTransfer(transferId) ?: return
+        cleanupCopyStaging(transfer)
+    }
+
+    private fun cleanupCopyStaging(transfer: Transfers) {
         val copyRoot = File(tempDir, "copy_staging").canonicalFile
         runCatching {
             val src = File(transfer.source).canonicalFile
@@ -833,14 +851,9 @@ class DriveSessionController(
         val key = masterKey ?: error("Vault is locked")
         _state.update { it.copy(isBusy = true, errorMessage = null) }
         return try {
-            val stats = VaultRestoreService.rebuildIndex(
-                gateway = gateway,
-                chatId = chatId,
-                masterKey = key,
-                vaultId = header.vaultId,
-                index = index,
-                tempDir = tempDir
-            )
+            val stats = engine.withJournalLock {
+                VaultRestoreService.rebuildIndex(gateway, chatId, key, header.vaultId, index, tempDir)
+            }
             refresh()
             stats
         } finally {
@@ -895,51 +908,4 @@ class DriveSessionController(
         val effective = if (reversed) itemComparator.reversed() else itemComparator
         return items.sortedWith(foldersFirst.then(effective))
     }
-
-    fun classifyFileFilter(node: Nodes): FileTypeFilter {
-        if (node.type == "folder") return FileTypeFilter.FOLDERS
-        val mime = node.mime?.lowercase().orEmpty()
-        val ext = node.name.substringAfterLast('.', "").lowercase()
-        return when {
-            mime.startsWith("image/") || ext in IMAGE_EXTS -> FileTypeFilter.IMAGES
-            mime.startsWith("video/") || ext in VIDEO_EXTS -> FileTypeFilter.VIDEOS
-            mime.startsWith("audio/") || ext in AUDIO_EXTS -> FileTypeFilter.AUDIO
-            mime == "application/pdf" || ext == "pdf" -> FileTypeFilter.PDFS
-            mime.startsWith("text/") || mime == "application/json" || ext in DOC_EXTS -> FileTypeFilter.DOCUMENTS
-            mime.contains("zip") || mime.contains("tar") || mime.contains("rar") || mime.contains("7z") || ext in ARCHIVE_EXTS -> FileTypeFilter.ARCHIVES
-            else -> FileTypeFilter.OTHER
-        }
-    }
-
-    private fun computeStorageStats(allNodes: List<Nodes>): StorageDashboardStats {
-        val active = allNodes.filter { it.trashed_at == null }
-        val trashed = allNodes.filter { it.trashed_at != null }
-        val activeFiles = active.filter { it.type == "file" }
-        var photoCount = 0
-        var videoCount = 0
-        val categories = linkedMapOf<FileTypeFilter, Long>()
-        for (file in activeFiles) {
-            val cat = classifyFileFilter(file)
-            if (cat == FileTypeFilter.IMAGES) photoCount++
-            if (cat == FileTypeFilter.VIDEOS) videoCount++
-            categories[cat] = (categories[cat] ?: 0L) + file.size
-        }
-        return StorageDashboardStats(
-            totalUsedBytes = activeFiles.sumOf { it.size },
-            trashBytes = trashed.filter { it.type == "file" }.sumOf { it.size },
-            fileCount = activeFiles.size,
-            folderCount = active.count { it.type == "folder" },
-            photoCount = photoCount,
-            videoCount = videoCount,
-            trashedCount = trashed.size,
-            byCategoryBytes = categories,
-            largestFiles = activeFiles.sortedByDescending { it.size }.take(10)
-        )
-    }
 }
-
-private val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg")
-private val VIDEO_EXTS = setOf("mp4", "mkv", "mov", "avi", "webm", "wmv", "m4v", "3gp")
-private val AUDIO_EXTS = setOf("mp3", "wav", "flac", "aac", "ogg", "m4a", "opus")
-private val DOC_EXTS = setOf("txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "xml", "log", "rtf", "odt", "kt", "java", "py", "js", "ts", "html", "css")
-private val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso")

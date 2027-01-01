@@ -28,7 +28,7 @@
 
 Most cloud drives charge monthly storage fees or hold the keys to read your private files. **CrypDrive** gives you a clean, **Google Drive-style** experience across **Windows, Linux, and Android** using your **own private Telegram channel** as encrypted blob storage:
 
-- **100% Free &amp; Unlimited Storage** — files live inside your private Telegram channel, never on CrypDrive's servers.
+- **Free with no CrypDrive storage cap** — files live inside your private Telegram channel, subject to Telegram limits and account access. Keep independent backups of important files.
 - **Zero-Knowledge Encryption** — every file is split into chunks and encrypted **on your device** (`AES-256-GCM`, `PDRV v1`) with randomized `.bin` filenames *before* Telegram ever sees it.
 - **Cross-Platform** — native installers for **Windows (`.msi`)**, **Linux (`.deb`)**, and **Android (`.apk`)**.
 - **Built-in Encrypted Media Player** — single-tap / click any movie or audio file to stream directly without decrypting the whole file to disk (dual-audio tracks, `.srt` / `.ass` / `.vtt` subtitles, speed, loop, fullscreen).
@@ -50,7 +50,7 @@ flowchart TD
     F --> G["Encrypted Append-Only Journal<br/>(Pinned in Telegram Channel)"]
     G --> E
 
-    H["OS Key Protection"] --> I["Windows: DPAPI (CurrentUser)<br/>Android: Keystore + BiometricPrompt<br/>Linux: POSIX 0600 config + Password"]
+    H["OS Key Protection"] --> I["Windows: DPAPI (CurrentUser)<br/>Android: Keystore + BiometricPrompt<br/>Linux: Secret Service + Password"]
     I --> F
 ```
 
@@ -80,16 +80,18 @@ flowchart TD
 Grab the latest installers from [**GitHub Releases**](https://github.com/abhaytaknet/CrypDrive/releases/latest):
 
 ### Windows (Windows 10 / 11, 64-bit)
-1. Download **`CrypDrive-1.0.1.msi`** from Releases.
+1. Download **`CrypDrive-1.0.2.msi`** from Releases.
 2. Double-click to install (per-user install — no administrator prompt required).
 3. Launch **CrypDrive** from the Start Menu or Desktop shortcut.
 4. Your encrypted session &amp; index live locally at `%LOCALAPPDATA%\CrypDriveData\`.
 
+Linux requires an unlocked Secret Service keyring and `libsecret-tools` (`sudo apt install libsecret-tools`). The first successful migration replaces the legacy JSON session with an encrypted file. Keep the keyring available to reopen it.
+
 ### Linux (Ubuntu 24.04+, Kali Linux Rolling, Linux Mint 22+, Debian 13)
-1. Download **`crypdrive_1.0.1_amd64.deb`** from Releases.
+1. Download **`crypdrive_1.0.2_amd64.deb`** from Releases.
 2. Double-click to install via Software Center / GDebi, **or** run in terminal:
    ```bash
-   sudo apt install ./crypdrive_1.0.1_amd64.deb
+   sudo apt install libsecret-tools ./crypdrive_1.0.2_amd64.deb
    ```
    *(If you want the built-in CrypDrive Player on Linux, ensure `libvlc5` and `vlc-plugin-base` are installed — `apt install` handles dependencies automatically.)*
 3. Launch **CrypDrive** from your Applications menu or run `crypdrive`.

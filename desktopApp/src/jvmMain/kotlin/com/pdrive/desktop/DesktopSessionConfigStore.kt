@@ -8,8 +8,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
 import java.util.Base64
 
@@ -76,6 +74,9 @@ class DesktopSessionConfigStore(
     private val legacyTdlibKeyFile = File(baseDir, "tdlib_local.key")
     private val posixConfigFile = File(baseDir, "session_config.json")
 
+    private val linux = LinuxSessionFile(baseDir)
+
+    @Synchronized
     fun loadWithStatus(): ConfigLoadResult {
         baseDir.mkdirs()
         var config: DesktopSessionConfig? = null
@@ -92,12 +93,18 @@ class DesktopSessionConfigStore(
                     return ConfigLoadResult.Error(e.message ?: "Failed to decrypt saved Windows session config.")
                 }
             }
-        } else if (posixConfigFile.isFile) {
+        } else {
             try {
-                val rawText = posixConfigFile.readText(Charsets.UTF_8)
-                config = json.decodeFromString<DesktopSessionConfig>(rawText)
+                val raw = linux.load()
+                if (raw != null) {
+                    try {
+                        config = json.decodeFromString<DesktopSessionConfig>(String(raw, Charsets.UTF_8))
+                    } finally {
+                        raw.zeroize()
+                    }
+                }
             } catch (e: Exception) {
-                return ConfigLoadResult.Error(e.message ?: "Failed to load saved Linux session config.")
+                return ConfigLoadResult.Error("Install libsecret-tools and unlock the desktop keyring. ${e.message}")
             }
         }
 
@@ -108,7 +115,7 @@ class DesktopSessionConfigStore(
             val legacyBytes = legacyTdlibKeyFile.readBytes()
             try {
                 effective = effective.copy(tdlibDbKeyBase64 = Base64.getEncoder().encodeToString(legacyBytes))
-                if (locker.isAvailable() && save(effective)) {
+                if (save(effective)) {
                     legacyTdlibKeyFile.writeBytes(ByteArray(32))
                     legacyTdlibKeyFile.delete()
                 }
@@ -135,10 +142,14 @@ class DesktopSessionConfigStore(
 
         val newKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val updated = current.copy(tdlibDbKeyBase64 = Base64.getEncoder().encodeToString(newKey))
-        save(updated)
+        if (!save(updated)) {
+            newKey.zeroize()
+            error("Cannot save session. Check OS credential storage (Linux requires libsecret-tools and an unlocked keyring).")
+        }
         return updated to newKey
     }
 
+    @Synchronized
     fun save(config: DesktopSessionConfig): Boolean {
         baseDir.mkdirs()
         if (locker.isAvailable()) {
@@ -152,35 +163,29 @@ class DesktopSessionConfigStore(
                 encoded.zeroize()
             }
         }
-        // Linux / macOS: store non-VaultMasterKey session config with strict owner-only 0600 permissions.
-        // VaultMasterKey itself is NEVER written to disk without Windows DPAPI.
-        return runCatching {
-            val tmp = File(baseDir, "${posixConfigFile.name}.tmp")
-            tmp.writeText(json.encodeToString(config), Charsets.UTF_8)
-            runCatching {
-                Files.setPosixFilePermissions(tmp.toPath(), PosixFilePermissions.fromString("rw-------"))
-            }
-            if (!tmp.renameTo(posixConfigFile)) {
-                posixConfigFile.writeText(json.encodeToString(config), Charsets.UTF_8)
-                tmp.delete()
-            }
-            runCatching {
-                Files.setPosixFilePermissions(posixConfigFile.toPath(), PosixFilePermissions.fromString("rw-------"))
-            }
+        val encoded = json.encodeToString(config).toByteArray(Charsets.UTF_8)
+        return try {
+            linux.save(encoded)
             true
-        }.getOrDefault(false)
+        } catch (_: Exception) {
+            false
+        } finally {
+            encoded.zeroize()
+        }
     }
 
     fun encodeVaultHeader(header: VaultHeader): String = json.encodeToString(header)
 
-    fun clear() {
+    @Synchronized
+    fun clear(): Boolean {
+        var ok = true
+        if (!locker.isAvailable() && !linux.clear()) ok = false
         locker.clearStoredKey()
-        if (posixConfigFile.exists()) {
-            runCatching { posixConfigFile.delete() }
-        }
+        if (posixConfigFile.exists() && runCatching { posixConfigFile.delete() }.getOrDefault(false).not()) ok = false
         if (legacyTdlibKeyFile.exists()) {
             runCatching { legacyTdlibKeyFile.writeBytes(ByteArray(32)) }
-            legacyTdlibKeyFile.delete()
+            if (!legacyTdlibKeyFile.delete()) ok = false
         }
+        return ok
     }
 }

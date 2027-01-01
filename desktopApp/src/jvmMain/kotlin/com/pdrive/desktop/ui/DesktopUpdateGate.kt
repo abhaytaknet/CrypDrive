@@ -52,9 +52,12 @@ fun DesktopMandatoryUpdateScreen(
             runCatching {
                 val existing = downloadedFile
                 val targetFile = if (existing != null && existing.isFile && existing.length() > 0L) {
+                    downloadedFile = null
+                    GitHubUpdateManager.verifyInstaller(update, existing)
+                    downloadedFile = existing
                     existing
                 } else {
-                    val tempDir = File(System.getProperty("java.io.tmpdir"), "crypdrive-updates").also { it.mkdirs() }
+                    val tempDir = java.nio.file.Files.createTempDirectory("crypdrive-update-").toFile()
                     val safeName = update.assetName.replace(Regex("[^A-Za-z0-9._-]"), "_")
                     val dest = File(tempDir, safeName)
                     GitHubUpdateManager.downloadUpdate(update, dest) { p ->
@@ -62,11 +65,7 @@ fun DesktopMandatoryUpdateScreen(
                     }.also { downloadedFile = it }
                 }
 
-                statusText = if (update.sha256Hex != null) {
-                    "Verified SHA-256! Launching installer..."
-                } else {
-                    "Launching installer..."
-                }
+                statusText = "Verified SHA-256! Launching installer..."
 
                 withContext(Dispatchers.IO) {
                     launchDesktopInstallerAndRelaunch(targetFile, isWindows)

@@ -69,9 +69,23 @@ class TransferWorker(
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 UNIQUE_WORK_NAME,
-                ExistingWorkPolicy.KEEP,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
                 request
             )
+        }
+
+        internal fun removeStagedFile(context: Context, path: String) {
+            val source = java.io.File(path)
+            val allowedRoots = listOf(
+                java.io.File(context.filesDir, "upload_staging").canonicalFile,
+                java.io.File(context.filesDir, "camera_backup_staging").canonicalFile
+            )
+            runCatching {
+                val canonical = source.canonicalFile
+                if (allowedRoots.any { root -> canonical.path.startsWith(root.path + java.io.File.separator) }) {
+                    if (canonical.exists()) canonical.delete()
+                }
+            }
         }
 
         fun cancelActiveDrain(context: Context) {
@@ -96,25 +110,32 @@ class TransferWorker(
     }
 
     override suspend fun doWork(): Result {
-        val controller = TransferRuntimeRegistry.current() ?: return Result.success()
+        val controller = TransferRuntimeRegistry.current() ?: return Result.retry()
         if (controller.state.value.isLocked) {
-            return Result.success()
+            return Result.retry()
         }
 
         try {
             while (!isStopped) {
-                val outcome = controller.processNextUpload() ?: break
+                if (controller.state.value.isLocked || TransferRuntimeRegistry.current() !== controller) return Result.retry()
+                val outcome = controller.processNextUpload()
+                if (outcome == null) {
+                    if (controller.nextWaitingRetryAtMillis() != null) return Result.retry()
+                    break
+                }
                 when (outcome) {
                     is TransferOutcome.Completed -> {
                         cleanupStagedSourceFile(controller, outcome.transferId)
                         continue
                     }
                     is TransferOutcome.WaitingFlood -> return Result.retry()
-                    is TransferOutcome.Failed -> return Result.retry()
+                    is TransferOutcome.Failed -> continue
                 }
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (_: Exception) {
+            return Result.retry()
         }
         return Result.success()
     }
@@ -125,31 +146,17 @@ class TransferWorker(
      */
     private fun cleanupStagedSourceFile(controller: com.pdrive.shared.session.DriveSessionController, transferId: String) {
         val transfer = controller.getTransfer(transferId) ?: return
-        val source = java.io.File(transfer.source)
-        val allowedRoots = listOf(
-            java.io.File(applicationContext.filesDir, "upload_staging").canonicalFile,
-            java.io.File(applicationContext.filesDir, "camera_backup_staging").canonicalFile
-        )
-        runCatching {
-            val canonical = source.canonicalFile
-            if (allowedRoots.any { root -> canonical.path.startsWith(root.path + java.io.File.separator) }) {
-                if (canonical.exists()) canonical.delete()
-            }
-        }
+        removeStagedFile(applicationContext, transfer.source)
     }
 
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val existing = manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID)
-            if (existing == null) {
-                val channel = NotificationChannel(
-                    NOTIFICATION_CHANNEL_ID,
-                    applicationContext.getString(R.string.transfer_notification_channel),
-                    NotificationManager.IMPORTANCE_LOW
-                )
-                manager.createNotificationChannel(channel)
-            }
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) == null) {
+            manager.createNotificationChannel(NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                applicationContext.getString(R.string.transfer_notification_channel),
+                NotificationManager.IMPORTANCE_LOW
+            ))
         }
     }
 }
@@ -163,10 +170,9 @@ object BatteryOptimizationHelper {
         val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val resolved = intent.resolveActivity(context.packageManager)
-        if (resolved != null) {
+        try {
             context.startActivity(intent)
-        } else {
+        } catch (_: android.content.ActivityNotFoundException) {
             val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = Uri.fromParts("package", context.packageName, null)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

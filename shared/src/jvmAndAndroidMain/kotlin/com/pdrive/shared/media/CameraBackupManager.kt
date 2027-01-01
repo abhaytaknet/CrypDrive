@@ -17,7 +17,8 @@ data class CameraMediaCandidate(
     val sourceFile: File,
     val mime: String,
     val modifiedMillis: Long = sourceFile.lastModified(),
-    val sizeBytes: Long = sourceFile.length()
+    val sizeBytes: Long = sourceFile.length(),
+    val displayName: String = sourceFile.name
 )
 
 data class CameraBackupScanSummary(
@@ -65,7 +66,16 @@ class CameraBackupManager(
         return folderId
     }
 
-    suspend fun scanAndEnqueue(candidates: List<CameraMediaCandidate>): CameraBackupScanSummary =
+    fun confirmed(mediaUri: String, modified: Long, size: Long): Boolean {
+        val record = index.getBackupItemByUri(mediaUri) ?: return false
+        return record.size == size && record.modified == modified &&
+            index.findDuplicateByContentHmac(record.content_hmac) != null
+    }
+
+    suspend fun scanAndEnqueue(
+        candidates: List<CameraMediaCandidate>,
+        verifyContentHash: Boolean = false
+    ): CameraBackupScanSummary =
         withContext(Dispatchers.IO) {
             val folderId = ensureBackupFolder()
             var queued = 0
@@ -77,12 +87,8 @@ class CameraBackupManager(
                 for (item in candidates) {
                     if (!item.sourceFile.isFile || !item.sourceFile.canRead()) continue
 
-                    // Fast path: already recorded with identical URI, size, and mtime
-                    val prevByUri = index.getBackupItemByUri(item.mediaUri)
-                    if (prevByUri != null &&
-                        prevByUri.size == item.sizeBytes &&
-                        prevByUri.modified == item.modifiedMillis
-                    ) {
+                    // Fast path: already recorded with identical URI, size, and mtime (skipped when deep-verifying content)
+                    if (!verifyContentHash && confirmed(item.mediaUri, item.modifiedMillis, item.sizeBytes)) {
                         skippedUri++
                         continue
                     }
@@ -92,10 +98,9 @@ class CameraBackupManager(
                     }
 
                     // Deduplicate across URIs/renames using keyed content HMAC
-                    val existingBackup = index.getBackupItemByHmac(contentHmac)
                     val existingVersion = index.findDuplicateByContentHmac(contentHmac)
-                    if (existingBackup != null || existingVersion != null) {
-                        val linkedNodeId = existingBackup?.node_id ?: existingVersion?.node_id
+                    if (existingVersion != null) {
+                        val linkedNodeId = existingVersion.node_id
                         index.upsertBackupItem(
                             mediaUri = item.mediaUri,
                             modified = item.modifiedMillis,
@@ -107,11 +112,21 @@ class CameraBackupManager(
                         continue
                     }
 
+                    if (index.listTransfers().any {
+                            it.state !in listOf("done", "failed") && it.content_hmac?.contentEquals(contentHmac) == true
+                        }) {
+                        skippedDup++
+                        continue
+                    }
+
                     val result = engine.enqueueUpload(
                         sourceFile = item.sourceFile,
+                        targetName = item.displayName,
                         parentId = folderId,
                         mime = item.mime,
-                        skipIfDuplicate = true
+                        skipIfDuplicate = true,
+                        cameraUri = item.mediaUri,
+                        cameraModified = item.modifiedMillis
                     )
                     when (result) {
                         is com.pdrive.shared.transfer.EnqueueResult.DuplicateFound -> {
@@ -125,13 +140,6 @@ class CameraBackupManager(
                             skippedDup++
                         }
                         is com.pdrive.shared.transfer.EnqueueResult.Queued -> {
-                            index.upsertBackupItem(
-                                mediaUri = item.mediaUri,
-                                modified = item.modifiedMillis,
-                                size = item.sizeBytes,
-                                contentHmac = contentHmac,
-                                nodeId = result.duplicateNodeId
-                            )
                             queued++
                         }
                     }

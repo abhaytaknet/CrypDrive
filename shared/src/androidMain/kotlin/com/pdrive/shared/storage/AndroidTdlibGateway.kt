@@ -468,7 +468,7 @@ class AndroidTdlibGateway : TelegramGateway {
                         "en",
                         "Android",
                         android.os.Build.VERSION.RELEASE ?: "Android",
-                        "1.0.1"
+                        "1.0.2"
                     )
                 ) { res ->
                     if (res is TdApi.Error) {

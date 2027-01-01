@@ -234,6 +234,9 @@ VALUES (?, ?, ?, ?);
 selectJournalByOpId:
 SELECT * FROM journal WHERE op_id = ?;
 
+appliedSince:
+SELECT message_id FROM journal WHERE message_id > ? ORDER BY message_id;
+
 selectMaxJournalMessageId:
 SELECT COALESCE(MAX(message_id), 0) FROM journal;
 
@@ -318,6 +321,18 @@ INSERT OR REPLACE INTO vault_meta(key, value) VALUES (?, ?);
 
 getVaultMeta:
 SELECT value FROM vault_meta WHERE key = ?;
+
+pendingObjectDeletes:
+SELECT key FROM vault_meta WHERE key LIKE 'delete-object:%';
+
+removeVaultMeta:
+DELETE FROM vault_meta WHERE key = ?;
+
+isReferenced:
+SELECT COUNT(*) FROM chunks WHERE message_id = ?;
+
+versionNode:
+SELECT node_id FROM versions WHERE id = ?;
 
 -- Backup items queries (Camera Backup deduplication)
 upsertBackupItem:

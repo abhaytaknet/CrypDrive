@@ -218,7 +218,8 @@ class DriveIndexRepository(
         }
         return IndexSnapshotPayload(
             vaultId = vaultId,
-            lastMessageId = getLastAppliedMessageId(),
+            formatVersion = 2,
+            lastMessageId = getLastSyncedMessageId(),
             createdMillis = nowMillis,
             nodes = nodes,
             versions = versions,
@@ -266,6 +267,80 @@ class DriveIndexRepository(
             queries.putVaultMeta("last_synced_message_id", snapshot.lastMessageId.toString())
             queries.putVaultMeta("entries_since_snapshot", "0")
         }
+    }
+
+    internal fun replaceIndex(snapshot: IndexSnapshotPayload, replay: List<Pair<Long, JournalEntryPayload>>): Int {
+        var applied = 0
+        db.transaction {
+            importSnapshot(snapshot)
+            for ((id, entry) in replay) if (applyJournalEntry(id, entry)) applied++
+            replay.lastOrNull()?.let { setLastSyncedMessageId(it.first) }
+        }
+        return applied
+    }
+
+    internal fun versionNode(id: String) = queries.versionNode(id).executeAsOneOrNull()
+
+    // Retain work across restarts in the existing encrypted DB. Never delete live objects.
+    private fun scheduleDeletes(ids: List<Long>) {
+        for (id in ids.distinct()) queries.putVaultMeta("delete-object:$id", "pending")
+    }
+
+    internal fun applyPublished(messageId: Long, entry: JournalEntryPayload) {
+        db.transaction {
+            val op = entry.operation
+            if (op is JournalOperation.PermanentDeleteNode) {
+                scheduleDeletes(collectSubtreeIds(op.nodeId).flatMap { getMessageIdsForNode(it) })
+            }
+            applyJournalEntry(messageId, entry)
+        }
+    }
+
+    internal fun enqueue(transfer: Transfers, cameraUri: String?, cameraModified: Long) {
+        db.transaction {
+            upsertTransfer(transfer)
+            if (cameraUri != null) queries.putVaultMeta("camera:${transfer.id}", "$cameraModified:$cameraUri")
+        }
+    }
+
+    internal fun resetChangedUpload(transfer: Transfers, previousCount: Long) {
+        db.transaction {
+            val old = getTransferChunks(transfer.id)
+            if (old.size.toLong() < previousCount) scheduleDeletes(old.map { it.message_id })
+            clearTransferChunks(transfer.id)
+            queries.removeVaultMeta("camera:${transfer.id}")
+            upsertTransfer(transfer)
+        }
+    }
+
+    internal fun completeUpload(transfer: Transfers, nodeId: String) {
+        db.transaction {
+            val record = queries.getVaultMeta("camera:${transfer.id}").executeAsOneOrNull()
+            if (record != null && transfer.content_hmac != null) {
+                upsertBackupItem(record.substringAfter(':'), record.substringBefore(':').toLong(),
+                    transfer.total_bytes, transfer.content_hmac, nodeId)
+                queries.removeVaultMeta("camera:${transfer.id}")
+            }
+            clearTransferChunks(transfer.id)
+            updateTransferState(transfer.id, transfer.chunk_count, transfer.total_bytes, "done")
+        }
+    }
+
+    internal fun discardUpload(id: String, cleanup: Boolean) {
+        db.transaction {
+            if (cleanup) scheduleDeletes(getTransferChunks(id).map { it.message_id })
+            clearTransferChunks(id)
+            queries.removeVaultMeta("camera:$id")
+            deleteTransfer(id)
+        }
+    }
+
+    internal fun pendingDeletes() = queries.pendingObjectDeletes().executeAsList()
+        .map { it.substringAfter(':').toLong() }
+        .filter { queries.isReferenced(it).executeAsOne() == 0L }
+
+    internal fun acknowledgeDeletes(ids: List<Long>) {
+        db.transaction { ids.forEach { queries.removeVaultMeta("delete-object:$it") } }
     }
 
     // Read queries
@@ -327,6 +402,8 @@ class DriveIndexRepository(
     fun setLastSyncedMessageId(messageId: Long) {
         queries.putVaultMeta("last_synced_message_id", maxOf(getLastSyncedMessageId(), messageId).toString())
     }
+
+    internal fun appliedSince(cursor: Long) = queries.appliedSince(cursor).executeAsList().toSet()
 
     fun getLastAppliedMessageId(): Long {
         val fromSync = getLastSyncedMessageId()

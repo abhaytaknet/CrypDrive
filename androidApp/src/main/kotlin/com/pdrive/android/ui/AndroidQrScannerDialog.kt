@@ -1,6 +1,8 @@
 package com.pdrive.android.ui
 
 import android.util.Size
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -77,7 +79,11 @@ fun AndroidQrScannerDialog(
                                         it.surfaceProvider = previewView.surfaceProvider
                                     }
                                     val analyzer = ImageAnalysis.Builder()
-                                        .setTargetResolution(Size(960, 720))
+                                        .setResolutionSelector(
+                                            ResolutionSelector.Builder().setResolutionStrategy(
+                                                ResolutionStrategy(Size(960, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                                            ).build()
+                                        )
                                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                         .build()
                                     val reader = MultiFormatReader().apply {

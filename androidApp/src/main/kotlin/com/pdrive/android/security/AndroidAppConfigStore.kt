@@ -132,11 +132,11 @@ class AndroidAppConfigStore(private val context: Context) {
             }
             val ct = cipher.doFinal(plain)
             val iv = cipher.iv
-            prefs.edit()
+            val ok = prefs.edit()
                 .putString(PREF_CT, Base64.encodeToString(ct, Base64.NO_WRAP))
                 .putString(PREF_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-                .apply()
-            true
+                .commit()
+            ok
         } catch (_: Exception) {
             false
         } finally {

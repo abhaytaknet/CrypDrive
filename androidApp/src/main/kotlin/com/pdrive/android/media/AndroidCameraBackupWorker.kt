@@ -12,7 +12,6 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.pdrive.android.transfer.TransferRuntimeRegistry
 import com.pdrive.android.transfer.TransferWorker
-import com.pdrive.shared.media.CameraBackupManager
 import com.pdrive.shared.media.CameraMediaCandidate
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -52,35 +51,30 @@ class AndroidCameraBackupWorker(
         }
     }
 
-    override suspend fun doWork(): Result {
-        val controller = TransferRuntimeRegistry.current() ?: return Result.success()
-        if (controller.state.value.isLocked) return Result.success()
-
-        val stagingDir = File(applicationContext.filesDir, "camera_backup_staging").also { it.mkdirs() }
-        val candidates = scanCameraMediaStore(stagingDir)
-        if (candidates.isEmpty()) return Result.success()
-
-        val backupManager = controller.createCameraBackupManager() ?: return Result.success()
-        val summary = backupManager.scanAndEnqueue(candidates)
-        // Clean up staged copies that were skipped (not referenced by any active/queued transfer)
-        val activeSources = controller.listTransfers()
-            .filter { it.state != "done" }
-            .mapNotNull { runCatching { File(it.source).canonicalPath }.getOrNull() }
-            .toSet()
-        stagingDir.listFiles()?.forEach { file ->
-            val path = runCatching { file.canonicalPath }.getOrNull()
-            if (path != null && path !in activeSources) {
-                file.delete()
-            }
+    override suspend fun doWork(): Result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        try {
+            runScan()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Result.retry()
         }
-        if (summary.queuedForUpload > 0) {
-            TransferWorker.enqueueDrain(applicationContext)
-        }
-        return Result.success()
     }
 
-    private fun scanCameraMediaStore(stagingDir: File): List<CameraMediaCandidate> {
-        val result = mutableListOf<CameraMediaCandidate>()
+    private suspend fun runScan(): Result {
+        val controller = TransferRuntimeRegistry.current() ?: return Result.retry()
+        val manager = controller.createCameraBackupManager() ?: return Result.retry()
+        val staging = File(applicationContext.filesDir, "camera_backup_staging").apply { mkdirs() }
+        val transfers = controller.listTransfers().filter { it.state != "done" && File(it.source).parentFile == staging }
+        val referenced = transfers.filter { File(it.source).isFile }.map { it.source }.toSet()
+        staging.listFiles()?.filter { it.absolutePath !in referenced }?.forEach { it.delete() }
+        // Only count actively queued/uploading/waiting files toward the staging cap so 4 paused or
+        // failed items never permanently block new photos (disk usableSpace check still protects storage).
+        val activeStates = setOf("queued", "uploading", "waiting")
+        val active = transfers.filter { it.state in activeStates && File(it.source).isFile }.map { it.source }.toSet()
+        var pending = active.size
+        if (pending > 0) TransferWorker.enqueueDrain(applicationContext)
+        // Bound storage while offline. Check confirmed URIs before opening media streams.
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -88,15 +82,16 @@ class AndroidCameraBackupWorker(
             MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.SIZE
         )
-        val selection = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        @Suppress("DEPRECATION")
+        val selection = if (android.os.Build.VERSION.SDK_INT >= 29) {
+            "${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
         } else {
-            null
+            "${MediaStore.MediaColumns.DATA} LIKE ?"
         }
-        val selectionArgs = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            arrayOf("%DCIM/Camera%")
+        val selectionArgs = if (android.os.Build.VERSION.SDK_INT >= 29) {
+            arrayOf("DCIM/Camera/")
         } else {
-            null
+            arrayOf("%/DCIM/Camera/%")
         }
 
         val collections = listOf(
@@ -104,6 +99,7 @@ class AndroidCameraBackupWorker(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video/mp4"
         )
 
+        var lowSpace = false
         for ((collectionUri, fallbackMime) in collections) {
             applicationContext.contentResolver.query(
                 collectionUri,
@@ -126,31 +122,36 @@ class AndroidCameraBackupWorker(
                     val sizeBytes = cursor.getLong(sizeCol)
                     val itemUri = ContentUris.withAppendedId(collectionUri, id)
 
+                    if (isStopped || controller.state.value.isLocked || TransferRuntimeRegistry.current() !== controller)
+                        return Result.retry()
+                    if (sizeBytes <= 0 || manager.confirmed(itemUri.toString(), modifiedMillis, sizeBytes)) continue
+                    if (pending >= 4) return Result.retry()
+                    val headroom = 160L * 1024 * 1024 // encrypted chunk, TDLib copy, safety margin
+                    if (sizeBytes > staging.usableSpace - headroom) {
+                        lowSpace = true
+                        continue
+                    }
                     val safeName = com.pdrive.shared.security.PathSanitizer.sanitizeFileName(displayName)
-                    val staged = com.pdrive.shared.security.PathSanitizer.safeChildFile(stagingDir, "${id}_$safeName")
-                    val copied = runCatching {
-                        if (!staged.isFile || staged.length() != sizeBytes) {
-                            applicationContext.contentResolver.openInputStream(itemUri)?.use { input ->
-                                staged.outputStream().use { output -> input.copyTo(output) }
-                            }
+                    val staged = File(staging, "${collectionUri.lastPathSegment}_${id}_${modifiedMillis}_${sizeBytes}_${fallbackMime.substringBefore('/')}")
+                    if (staged.absolutePath in active) continue
+                    try {
+                        val copied = applicationContext.contentResolver.openInputStream(itemUri)?.use { input ->
+                            staged.outputStream().use { output -> input.copyTo(output) }
                         }
-                        staged.isFile
-                    }.getOrDefault(false)
-
-                    if (copied) {
-                        result.add(
-                            CameraMediaCandidate(
-                                mediaUri = itemUri.toString(),
-                                sourceFile = staged,
-                                mime = mime,
-                                modifiedMillis = modifiedMillis,
-                                sizeBytes = sizeBytes
-                            )
-                        )
+                        if (copied != sizeBytes) return Result.retry()
+                        val candidate = CameraMediaCandidate(itemUri.toString(), staged, mime, modifiedMillis, sizeBytes, safeName)
+                        if (manager.scanAndEnqueue(listOf(candidate)).queuedForUpload > 0) {
+                            pending++
+                            TransferWorker.enqueueDrain(applicationContext)
+                        }
+                    } finally {
+                        if (controller.listTransfers().none { it.source == staged.absolutePath && it.state != "done" }) {
+                            staged.delete()
+                        }
                     }
                 }
             }
         }
-        return result
+        return if (lowSpace) Result.retry() else Result.success()
     }
 }

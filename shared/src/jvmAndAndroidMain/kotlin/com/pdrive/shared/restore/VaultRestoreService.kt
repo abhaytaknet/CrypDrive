@@ -15,6 +15,7 @@ import com.pdrive.shared.index.db.DriveDatabase
 import com.pdrive.shared.storage.CaptionType
 import com.pdrive.shared.storage.TelegramGateway
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -203,79 +204,74 @@ object VaultRestoreService {
                 .filter { it.captionType == CaptionType.SNAPSHOT }
                 .sortedBy { it.messageId }
 
-            val newestSnapshotMsg = pinnedSnapshots.lastOrNull()
-            var startAfterMessageId = 0L
-            var usedSnapshot = false
-
-            if (newestSnapshotMsg != null) {
-                val tempSnap = File(tempDir, "snap_dl_${UUID.randomUUID()}.pdrv")
+            // v1 snapshots used the largest locally applied ID, which could hide gaps.
+            // Replay from zero for these channels. Never replace a live index until the
+            // entire candidate and journal tail have authenticated.
+            var problem: Exception? = null
+            for (candidate in pinnedSnapshots.asReversed() + listOf(null)) {
                 try {
-                    gateway.downloadDocumentByMessageId(chatId, newestSnapshotMsg.messageId, tempSnap.absolutePath)
-                    val (_, plaintext) = PdrvObjectCipher.decryptBytes(
-                        ciphertext = tempSnap.readBytes(),
-                        fileKey = journalKey,
-                        expectedObjectType = ObjectType.INDEX_SNAPSHOT
-                    )
-                    val snapshot = json.decodeFromString<IndexSnapshotPayload>(String(plaintext, Charsets.UTF_8))
-                    require(snapshot.vaultId == vaultId) {
-                        "Snapshot vaultId mismatch (${snapshot.vaultId} != $vaultId)"
+                    val snapshot = if (candidate == null) {
+                        IndexSnapshotPayload(
+                            vaultId = vaultId, lastMessageId = 0, createdMillis = System.currentTimeMillis(),
+                            nodes = emptyList(), versions = emptyList(), chunks = emptyList()
+                        )
+                    } else {
+                        val file = File.createTempFile("snap_", ".pdrv", tempDir)
+                        try {
+                            gateway.downloadDocumentByMessageId(chatId, candidate.messageId, file.absolutePath)
+                            val (_, bytes) = PdrvObjectCipher.decryptBytes(
+                                ciphertext = file.readBytes(), fileKey = journalKey,
+                                expectedObjectType = ObjectType.INDEX_SNAPSHOT
+                            )
+                            json.decodeFromString<IndexSnapshotPayload>(String(bytes, Charsets.UTF_8)).also {
+                                require(it.vaultId == vaultId && it.formatVersion == 2)
+                                require(it.lastMessageId in 0L until candidate.messageId)
+                                val counts = it.chunks.groupingBy { chunk -> chunk.versionId }.eachCount()
+                                require(it.versions.all { version -> counts[version.id] == version.chunkCount })
+                            }
+                        } finally {
+                            file.delete()
+                        }
                     }
-                    index.importSnapshot(snapshot)
-                    startAfterMessageId = snapshot.lastMessageId
-                    usedSnapshot = true
-                } finally {
-                    tempSnap.delete()
+                    val history = gateway.listMessagesAfter(chatId, snapshot.lastMessageId, CaptionType.JOURNAL)
+                        .sortedBy { it.messageId }
+                    if (candidate == null && history.isEmpty() && (problem != null || index.countNodes() > 0)) {
+                        throw IllegalStateException("No usable snapshot or journal. Local index preserved.", problem)
+                    }
+                    val latest = history.lastOrNull()?.messageId ?: snapshot.lastMessageId
+                    check(latest >= index.getLastAppliedMessageId()) {
+                        "Channel history is behind the local index. Retry sync later."
+                    }
+                    val tailIds = history.mapTo(hashSetOf()) { it.messageId }
+                    check(tailIds.containsAll(index.appliedSince(snapshot.lastMessageId))) {
+                        "Channel history is incomplete. Local index preserved."
+                    }
+                    val replay = history.map { msg ->
+                        val file = File.createTempFile("jnl_", ".pdrv", tempDir)
+                        try {
+                            gateway.downloadDocumentByMessageId(chatId, msg.messageId, file.absolutePath)
+                            val (_, bytes) = PdrvObjectCipher.decryptBytes(
+                                ciphertext = file.readBytes(), fileKey = journalKey,
+                                expectedObjectType = ObjectType.JOURNAL_ENTRY
+                            )
+                            msg.messageId to json.decodeFromString<JournalEntryPayload>(String(bytes, Charsets.UTF_8))
+                        } finally {
+                            file.delete()
+                        }
+                    }
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    val replayed = index.replaceIndex(snapshot, replay)
+                    return@withContext RebuildStats(candidate != null, candidate?.messageId, replayed, index.countNodes())
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (wait: com.pdrive.shared.storage.TelegramFloodWaitException) {
+                    throw wait
+                } catch (failure: Exception) {
+                    if (candidate == null) throw failure
+                    problem = failure
                 }
-            } else {
-                // No snapshot yet: start from an empty index and replay from message 0
-                index.importSnapshot(
-                    IndexSnapshotPayload(
-                        vaultId = vaultId,
-                        lastMessageId = 0L,
-                        createdMillis = System.currentTimeMillis(),
-                        nodes = emptyList(),
-                        versions = emptyList(),
-                        chunks = emptyList()
-                    )
-                )
             }
-
-            // Replay all journal entries strictly after startAfterMessageId in ascending messageId order
-            val journalMessages = gateway.listMessagesAfter(chatId, startAfterMessageId, CaptionType.JOURNAL)
-            var replayed = 0
-            var highestSeen = startAfterMessageId
-
-            for (msg in journalMessages) {
-                val tempJnl = File(tempDir, "jnl_dl_${UUID.randomUUID()}.pdrv")
-                try {
-                    gateway.downloadDocumentByMessageId(chatId, msg.messageId, tempJnl.absolutePath)
-                    val (_, plaintext) = PdrvObjectCipher.decryptBytes(
-                        ciphertext = tempJnl.readBytes(),
-                        fileKey = journalKey,
-                        expectedObjectType = ObjectType.JOURNAL_ENTRY
-                    )
-                    val entry = json.decodeFromString<JournalEntryPayload>(String(plaintext, Charsets.UTF_8))
-                    if (index.applyJournalEntry(msg.messageId, entry)) {
-                        replayed++
-                    }
-                    if (msg.messageId > highestSeen) {
-                        highestSeen = msg.messageId
-                    }
-                } finally {
-                    tempJnl.delete()
-                }
-            }
-
-            if (highestSeen > startAfterMessageId) {
-                index.setLastSyncedMessageId(highestSeen)
-            }
-
-            RebuildStats(
-                usedSnapshot = usedSnapshot,
-                snapshotMessageId = newestSnapshotMsg?.messageId,
-                replayedJournalEntries = replayed,
-                totalNodes = index.countNodes()
-            )
+            error("Unable to rebuild index")
         } finally {
             journalKey.close()
         }

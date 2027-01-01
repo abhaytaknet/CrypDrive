@@ -57,12 +57,13 @@ class MediaEngineTest {
             assertEquals(1, firstScan.queuedForUpload)
             assertEquals(1, firstScan.skippedDuplicateContent)
 
-            // Re-scanning same URI should hit fast-path skip
+            // A pending upload suppresses duplicate queue entries but is not a confirmed backup.
             val secondScan = backupMgr.scanAndEnqueue(
                 listOf(CameraMediaCandidate("content://media/1", photo1, "image/jpeg"))
             )
             assertEquals(0, secondScan.queuedForUpload)
-            assertEquals(1, secondScan.skippedAlreadyBackedUp)
+            assertEquals(0, secondScan.skippedAlreadyBackedUp)
+            assertEquals(1, secondScan.skippedDuplicateContent)
 
             // 2. Encrypted Thumbnail Service round-trip & tamper check
             val thumbDir = File(tempDir, "thumbs")
