@@ -1,0 +1,17 @@
+CrypDrive
+Copyright (c) 2026–2027 Abhay Singh Taknet and CrypDrive contributors
+
+CrypDrive's original application source code, build scripts and Markdown
+documentation are licensed under the GNU General Public License, version 3
+only (SPDX: GPL-3.0-only). See LICENSE. This grant covers the original
+software in the CrypDrive v1.0.2 source as well.
+
+Third-party material remains subject to its own license and copyright notices.
+See THIRD_PARTY_LICENSES.txt and licenses/.
+
+The CrypDrive name and logo, including copies used as app and installer icons,
+are covered by TRADEMARK.md. The CrypDrive research paper PDF and launch media
+are outside the software license. Rights in those materials are reserved by
+their respective owners except where a separate permission applies.
+
+Official project: https://github.com/abhaytaknet/CrypDrive

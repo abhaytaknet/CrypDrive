@@ -1,19 +1,94 @@
-CrypDrive — Third-Party Open-Source Notices
-=============================================
+CrypDrive third-party software
 
-1. libVLC (VideoLAN)
-   - License: GNU Lesser General Public License v2.1 or later (LGPLv2.1+)
-   - Usage: Dynamically loaded native playback engine on Windows (never statically linked or copied as GPL source).
-   - Source & info: https://www.videolan.org/vlc/libvlc.html
+The versions below describe the v1.0.2 source and the matching runtime
+artifacts where identified. See the Gradle version catalog for direct
+dependency versions and the packaged artifacts for resolved versions.
+Original notices and terms stay with their respective components.
+Full license texts referenced here are available in licenses/ or in LICENSE.
 
-2. vlcj (caprica software)
-   - License: GNU General Public License v3.0 (GPLv3)
-   - Usage: JVM bindings for libVLC embedded in CrypDrive Desktop Player.
-   - Source & info: https://github.com/caprica/vlcj
+Platform groups
 
-3. TDLib / TDLight Java
-   - License: Boost Software License 1.0 (BSL-1.0) / LGPL-3.0 (TDLight Java wrapper)
-   - Source & info: https://github.com/tdlight-team/tdlight-java
+- Kotlin, kotlinx.coroutines and kotlinx.serialization (JetBrains);
+  Compose Multiplatform 1.8.2 and Skiko 0.9.4.2 (JetBrains);
+  AndroidX including Compose, WorkManager, CameraX and Media3 (Android Open
+  Source Project); SQLDelight 2.1.0 (Cash App and contributors);
+  ZXing Core 3.5.3 (ZXing authors). Apache License 2.0.
+  https://github.com/JetBrains/kotlin
+  https://github.com/Kotlin/kotlinx.coroutines
+  https://github.com/Kotlin/kotlinx.serialization
+  https://github.com/JetBrains/compose-multiplatform
+  https://github.com/JetBrains/skiko
+  https://github.com/androidx/androidx
+  https://github.com/androidx/media
+  https://github.com/cashapp/sqldelight
+  https://github.com/zxing/zxing
 
-4. Bouncy Castle, ZXing, SQLDelight, SQLCipher, Jetpack / Compose Multiplatform
-   - Respective Apache 2.0 / BSD / MIT licenses apply.
+- Bouncy Castle Provider 1.87. Copyright and license from the provider JAR
+  in licenses/Bouncy-Castle.txt.
+  https://www.bouncycastle.org/licence.html
+
+Android
+
+- SQLCipher for Android 4.9.0 (Zetetic LLC). See licenses/SQLCipher.txt for
+  the SQLCipher Community Edition copyright, terms and disclaimer. See
+  Zetetic's licensing page for SQLCipher and its upstream attributions.
+  https://www.zetetic.net/sqlcipher/license/
+  https://github.com/sqlcipher/sqlcipher/tree/v4.9.0
+  https://github.com/sqlcipher/sqlcipher-android
+
+- TDLib Android Core 0.1.4 (Akash Priyadarshi and contributors) and TDLib
+  (Telegram and contributors). Boost Software License 1.0.
+  https://github.com/AkashPriyadarshii/tdlib-android
+  https://github.com/tdlib/td
+
+Desktop
+
+- vlcj and vlcj-natives 4.8.3 (Caprica Software). Distributed under the
+  GNU GPL; version 3 of the license is included in LICENSE.
+  https://github.com/caprica/vlcj
+  https://github.com/caprica/vlcj-natives
+
+- libVLC (VideoLAN and contributors). The desktop player uses a separately
+  installed VLC engine. The engine is generally LGPL 2.1 or later.
+  Individual VLC modules may have different terms.
+  https://www.videolan.org/vlc/libvlc.html
+  https://www.videolan.org/legal.html
+
+- TDLight Java 3.5.9+td.1.8.68 (TDLight Team and contributors). GNU LGPL
+  version 3. Native TDLight is based on TDLib and uses the Boost Software
+  License 1.0. Consult the upstream projects for component-specific notices.
+  https://github.com/tdlight-team/tdlight-java
+  https://github.com/tdlight-team/tdlight
+
+- SQLite JDBC Crypt 3.51.1.0 (Willena and upstream authors). Apache License
+  2.0 with the upstream Zentus BSD notice reproduced in
+  licenses/SQLite-JDBC-Zentus.txt. SQLite itself is in the public domain.
+  https://github.com/Willena/sqlite-jdbc-crypt
+  https://sqlite.org/copyright.html
+
+- JNA and JNA Platform 5.14.0 (JNA contributors). Available under Apache
+  License 2.0 or GNU LGPL 2.1 or later.
+  https://github.com/java-native-access/jna/tree/5.14.0
+
+- SLF4J API 2.0.5 (QOS.ch). MIT license and copyright statement in
+  licenses/SLF4J-MIT.txt.
+  https://www.slf4j.org/license.html
+
+- Reactive Streams 1.0.4 (Reactive Streams contributors). MIT No
+  Attribution (MIT-0), as declared in the published Maven artifact.
+  https://github.com/reactive-streams/reactive-streams-jvm/tree/v1.0.4
+
+- Atlassian Util Concurrent 4.0.1 (Atlassian and contributors), bundled
+  with TDLight; JetBrains Java Annotations 23.0.0 (JetBrains and
+  contributors). Apache License 2.0.
+  https://bitbucket.org/atlassian/atlassian-util-concurrent/
+  https://github.com/JetBrains/java-annotations
+
+- OpenJDK 21 runtime. GPL version 2 with the Classpath Exception where
+  designated by upstream. Additional component notices are provided in
+  the runtime's legal/ directory. See the vendor and build metadata in the
+  packaged runtime for the matching source.
+  https://openjdk.org/legal/gplv2+ce.html
+
+CrypDrive v1.0.2 application source and build files
+https://github.com/abhaytaknet/CrypDrive/tree/v1.0.2

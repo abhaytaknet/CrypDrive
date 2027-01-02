@@ -224,7 +224,13 @@ A formal 6-page systems &amp; security research paper describing CrypDrive (`v1.
   - [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md) — security audit notes
   - [`docs/SETUP.md`](docs/SETUP.md) — developer setup
   - [`docs/WINDOWS_INSTALLER.md`](docs/WINDOWS_INSTALLER.md) — MSI packaging guide
-  - [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) — open-source attributions (`libVLC` LGPLv2.1+, `vlcj` GPLv3, `TDLight`/`TDLib`, `SQLCipher`, `Bouncy Castle`, `ZXing`, `Media3`, `CameraX`, `Compose Multiplatform`)
+  - [Third-party licenses and source links](THIRD_PARTY_LICENSES.txt)
+
+## License and branding
+
+CrypDrive’s original application source, build scripts and Markdown documentation are available under [GNU GPL v3.0 only](LICENSE). See the [copyright statement](COPYRIGHT) for scope and the [brand policy](TRADEMARK.md) for use of the CrypDrive name and logo. Third-party components retain their original terms, listed in the [third-party notices](THIRD_PARTY_LICENSES.txt).
+
+The source for the published v1.0.2 app is available at the [v1.0.2 tag](https://github.com/abhaytaknet/CrypDrive/tree/v1.0.2). See the [packaging guide](docs/RELEASE_LICENSES.md) for the additional source and notices associated with runtime dependencies.
 
 ---
 
